@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.2
+
+### English
+
+- Harden remote sign-in and Web session security, and isolate PostgreSQL runtime access.
+- Improve Web console contrast and loading states.
+
+### 简体中文
+
+- 加固远程登录与 Web 会话安全，隔离 PostgreSQL 运行时访问权限。
+- 改善 Web 控制台的对比度和加载状态。
+
 ## v0.5.1
 
 ### English
