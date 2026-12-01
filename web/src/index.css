@@ -1,6 +1,39 @@
 @import "tailwindcss";
 @import "@x0c/ui/styles.css";
 
+:root,
+:root[data-theme="light"] {
+  --sql-keyword: #1d4ed8;
+  --sql-string: #15803d;
+  --sql-number: #b45309;
+  --sql-comment: #71717a;
+  --sql-ident: #0f766e;
+  --sql-fn: #6d28d9;
+  --sql-operator: #52525b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --sql-keyword: #7dd3fc;
+    --sql-string: #86efac;
+    --sql-number: #fcd34d;
+    --sql-comment: #71717a;
+    --sql-ident: #5eead4;
+    --sql-fn: #c4b5fd;
+    --sql-operator: #a1a1aa;
+  }
+}
+
+:root[data-theme="dark"] {
+  --sql-keyword: #7dd3fc;
+  --sql-string: #86efac;
+  --sql-number: #fcd34d;
+  --sql-comment: #71717a;
+  --sql-ident: #5eead4;
+  --sql-fn: #c4b5fd;
+  --sql-operator: #a1a1aa;
+}
+
 @layer base {
   * {
     scrollbar-width: thin;
