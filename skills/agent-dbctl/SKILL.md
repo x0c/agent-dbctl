@@ -1,6 +1,6 @@
 ---
 name: agent-dbctl
-description: "Query, inspect, debug, or modify databases (PostgreSQL, openGauss/GaussDB/Vastbase/GBase 8c, KingbaseES, Dameng DM8, TDengine, MySQL/TiDB/OceanBase/PolarDB/TDSQL/GoldenDB/GBase 8a, SQLite, ClickHouse, SQL Server, Oracle, MongoDB, Elasticsearch/Easysearch, Redis) safely through agent-dbctl instead of raw psql, gsql, ksql, disql, mysql, clickhouse-client, sqlcmd, sqlplus, mongosh, or redis-cli. Use whenever a task involves inspecting schemas or tables, debugging database state, running SQL/Mongo/Elasticsearch/Redis queries, checking EXPLAIN plans, or submitting staging/production data changes for human Web approval."
+description: "Query, inspect, debug, or modify databases through agent-dbctl instead of raw clients (psql, gsql, ksql, disql, mysql, clickhouse-client, sqlcmd, sqlplus, mongosh, redis-cli). Covers PostgreSQL/compatibles (openGauss, GaussDB, Vastbase, GBase 8c, KingbaseES, Dameng DM8), TDengine, MySQL family (TiDB, OceanBase, PolarDB, TDSQL, GoldenDB, GBase 8a), SQLite, ClickHouse, SQL Server, Oracle, MongoDB, Elasticsearch/Easysearch, Redis. Use for schema/table inspection, database debugging, SQL/Mongo/Elasticsearch/Redis queries, EXPLAIN plans, and staging/production changes requiring human Web approval. Not for PG 9.6 DDL drafting (postgres96-create-table), PG 9.6 batch schema export (postgres96-export-table-schema), Java/MyBatis entity-table mapping (mybatis-table-mapper), or MySQL SQL review tickets (mcyearning)."
 ---
 
 # agent-dbctl Skill
