@@ -113,7 +113,7 @@ func SanitizeTicketURL(rawURL string) string {
 // Submit creates a pending approval ticket, notifies the provider, and starts expiry tracking.
 func (m *Manager) Submit(ctx context.Context, providerName string, op types.Operation, detail types.TargetDetail, timeoutSec int) (types.ApprovalRequest, string, error) {
 	if timeoutSec <= 0 {
-		timeoutSec = 120
+		timeoutSec = 600
 	}
 	m.mu.Lock()
 	prov, ok := m.providers[providerName]

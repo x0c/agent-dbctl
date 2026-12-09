@@ -38,6 +38,7 @@ import { AuditTab } from './components/AuditTab'
 import { CatalogTab, type CatalogSubTab } from './components/CatalogTab'
 import { DeviceAuthView } from './components/DeviceAuthView'
 import { DriversTab } from './components/DriversTab'
+import { FocusedApprovalView } from './components/FocusedApprovalView'
 import { LoginView } from './components/LoginView'
 import { PoliciesTab, type PoliciesSubTab } from './components/PoliciesTab'
 import { EMPTY_CATALOG, clearCachedCatalog, loadCachedCatalog, saveCachedCatalog } from './lib/catalog'
@@ -168,6 +169,7 @@ export function App() {
   const [pendingCount, setPendingCount] = useState<number>(0)
   const [cmdOpen, setCmdOpen] = useState(false)
   const [deviceViewOpen, setDeviceViewOpen] = useState(initialLink.deviceAuth)
+  const [focusedApprovalId, setFocusedApprovalId] = useState<string | null>(initialLink.approvalId)
 
   const handleUnauthenticated = (info?: PublicAuthInfo) => {
     clearCachedCatalog()
@@ -279,6 +281,40 @@ export function App() {
     )
   }
 
+  const handleToggleFreeze = async (next: boolean) => {
+    if (!bootstrap?.global_security) return
+    try {
+      const updated = await api.saveGlobalSecurity({
+        ...bootstrap.global_security,
+        prod_read_only_freeze: next,
+      })
+      setBootstrap((prev) => (prev ? { ...prev, global_security: updated } : prev))
+      toast.success(next ? t('freeze.enabledToast') : t('freeze.disabledToast'))
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t('freeze.toggleFailed'))
+    }
+  }
+
+  if (focusedApprovalId) {
+    return (
+      <>
+        <FocusedApprovalView
+          approvalId={focusedApprovalId}
+          approvalToken={initialLink.approvalToken}
+          catalog={catalog}
+          globalSecurity={bootstrap?.global_security ?? null}
+          onToggleFreeze={handleToggleFreeze}
+          onOpenConsole={() => {
+            window.history.replaceState({}, '', '/')
+            setFocusedApprovalId(null)
+            setTab('approvals')
+          }}
+        />
+        <Toaster />
+      </>
+    )
+  }
+
   const isServerMode = bootstrap?.mode === 'server'
   const navItems: Array<AdminNavItem & { id: Tab }> = [
     {
@@ -303,19 +339,7 @@ export function App() {
       : []),
   ]
 
-  const handleToggleFreeze = async (next: boolean) => {
-    if (!bootstrap?.global_security) return
-    try {
-      const updated = await api.saveGlobalSecurity({
-        ...bootstrap.global_security,
-        prod_read_only_freeze: next,
-      })
-      setBootstrap((prev) => (prev ? { ...prev, global_security: updated } : prev))
-      toast.success(next ? t('freeze.enabledToast') : t('freeze.disabledToast'))
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : t('freeze.toggleFailed'))
-    }
-  }
+
 
   const sections: Array<{ title?: string; items: Array<AdminNavItem & { id: Tab }> }> = []
   for (const item of navItems) {

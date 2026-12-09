@@ -643,7 +643,7 @@ Agent defaults:
 			}
 			if client.IsRemote() && waitVal && !execOpts.dryRun && !execOpts.preflight &&
 				(resp.Status == types.OpWaitingApproval || resp.Status == types.OpRunning || resp.Status == types.OpPending) {
-				waitDur := 120 * time.Second
+				waitDur := 600 * time.Second
 				if resp.Evaluation.EffectivePolicy.ApprovalTimeoutSec > 0 {
 					waitDur = time.Duration(resp.Evaluation.EffectivePolicy.ApprovalTimeoutSec) * time.Second
 				}

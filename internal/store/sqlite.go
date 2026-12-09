@@ -623,7 +623,7 @@ func (s *Store) seedDefaults(ctx context.Context) error {
 					id, exec_timeout_sec, approval_timeout_sec, max_rows, max_bytes,
 					explain_max_rows, prod_read_only_freeze, block_multi_statement_in_prod,
 					default_approval_provider, redact_audit_literals, require_reason_for_approval, forbid_self_approval, updated_at_utc
-				) VALUES (1, 15, 120, 200, 262144, 100000, 0, 1, 'local-web', 1, 1, 1, ?)`, now)
+				) VALUES (1, 15, 600, 200, 262144, 100000, 0, 1, 'local-web', 1, 1, 1, ?)`, now)
 			if err != nil {
 				return err
 			}

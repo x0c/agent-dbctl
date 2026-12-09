@@ -869,6 +869,8 @@ export const api = {
 
   listApprovals: (status?: string) =>
     request<{ items: ApprovalRecord[] }>(`/api/v1/approvals${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  getApproval: (id: string) =>
+    request<ApprovalRecord>(`/api/v1/approvals/${encodeURIComponent(id)}`),
   approve: (id: string, body: { reviewer?: string; note?: string; token?: string }) =>
     request<ApprovalRecord>(`/api/v1/approvals/${id}/approve`, { method: 'POST', body: JSON.stringify(body) }),
   reject: (id: string, body: { reviewer?: string; note?: string; token?: string }) =>

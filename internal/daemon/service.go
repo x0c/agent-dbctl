@@ -1660,7 +1660,7 @@ func (s *Service) TestRiskPattern(ctx context.Context, req types.PatternTestRequ
 		if err != nil {
 			globalCfg = types.GlobalSecurityConfig{
 				ExecTimeoutSec:          15,
-				ApprovalTimeoutSec:      120,
+				ApprovalTimeoutSec:      600,
 				MaxRows:                 200,
 				MaxBytes:                262144,
 				ExplainMaxRows:           100000,

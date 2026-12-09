@@ -280,6 +280,7 @@ export function QueryReviewViewer({
   jumpTarget,
   isFullscreen = false,
   onOpenFullscreen,
+  viewportClassName = 'min-h-[140px] max-h-[56vh]',
 }: {
   queryText: string
   engine: string
@@ -287,6 +288,7 @@ export function QueryReviewViewer({
   jumpTarget?: { fragment?: string; seq: number } | null
   isFullscreen?: boolean
   onOpenFullscreen?: () => void
+  viewportClassName?: string
 }) {
   const { t } = useI18n()
 
@@ -582,7 +584,7 @@ export function QueryReviewViewer({
   return (
     <div className={isFullscreen ? 'flex min-h-0 flex-1 flex-col' : 'flex flex-col'}>
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-4 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/25 px-4 py-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono text-xs text-muted-foreground tabular-nums">{statsLabel}</span>
           {activeAnalysis.counts.noWhere > 0 && (
@@ -795,7 +797,7 @@ export function QueryReviewViewer({
             }
           }}
           className={`overflow-auto bg-background py-2.5 ${
-            isFullscreen ? 'min-h-0 flex-1' : 'min-h-[140px] max-h-[56vh]'
+            isFullscreen ? 'min-h-0 flex-1' : viewportClassName
           }`}
         >
           {isVirtualized ? (

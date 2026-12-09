@@ -231,4 +231,4 @@ agent-dbctl login --token-stdin
 | **[agentsync](https://github.com/x0c/agentsync)** | 从单一本地真源跨工具同步 `AGENTS.md`、`CLAUDE.md`、Skills 与 MCP 配置。 |
 | **[agent-doc-skills](https://github.com/x0c/agent-doc-skills)** | 面向 Coding Agent 的可导航项目知识库技能套件（`doc-init`、`doc-update`、`doc-compact`）。 |
 | **[shell-gate](https://github.com/x0c/shell-gate)** | 基于 Go 的自托管 ttyd 浏览器终端网关，支持 Passkey、TOTP 两步验证与持久标签页。 |
-| **[sesskit](https://github.com/x0c/sesskit)** | 解析并导出本机 Claude Code、Codex CLI 与 Cursor 会话记录文件。 |
+| **[seshkit](https://github.com/x0c/seshkit)** | 解析并导出本机 Claude Code、Codex CLI 与 Cursor 会话记录文件。 |
