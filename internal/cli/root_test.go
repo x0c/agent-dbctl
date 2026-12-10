@@ -49,7 +49,7 @@ func TestRenderExecOutcomeHumanTTYConcise(t *testing.T) {
 				},
 			},
 		}
-		code := renderExecOutcome(ic, resp, "", false, types.Meta{DryRun: true})
+		code := renderExecOutcomeWithOpts(ic, resp, execRenderOpts{format: "auto"}, types.Meta{DryRun: true})
 		if code != types.ExitSuccess {
 			t.Fatalf("expected ExitSuccess, got %d", code)
 		}
@@ -105,7 +105,7 @@ func TestRenderExecOutcomeHumanTTYConcise(t *testing.T) {
 				TriggerReasons: []string{"preflight_full_scan"},
 			},
 		}
-		code := renderExecOutcome(ic, resp, "", false, types.Meta{Preflight: true})
+		code := renderExecOutcomeWithOpts(ic, resp, execRenderOpts{format: "auto"}, types.Meta{Preflight: true})
 		if code != types.ExitSuccess {
 			t.Fatalf("expected ExitSuccess, got %d", code)
 		}
@@ -141,17 +141,17 @@ func TestRenderExecOutcomeHumanTTYConcise(t *testing.T) {
 			},
 			Evaluation: types.PolicyEvaluation{Decision: types.DecisionAllow},
 		}
-		renderExecOutcome(ic, resp, "", false, types.Meta{Preflight: true})
+		renderExecOutcomeWithOpts(ic, resp, execRenderOpts{format: "auto"}, types.Meta{Preflight: true})
 		if !strings.Contains(out.String(), "Preflight: supported=false full_scan=false est_rows=0") ||
 			!strings.Contains(out.String(), "Warnings:  MongoDB preflight requires JSON RunCommand syntax") {
 			t.Fatalf("unexpected unsupported preflight output:\n%s", out.String())
 		}
 
 		out.Reset()
-		renderExecOutcome(ic, types.ExecResponse{
+		renderExecOutcomeWithOpts(ic, types.ExecResponse{
 			Status: types.OpSucceeded,
 			Result: &types.ExecResult{ReturnedRows: 0, LatencyMs: 4},
-		}, "", false, types.Meta{})
+		}, execRenderOpts{format: "auto"}, types.Meta{})
 		if strings.TrimSpace(out.String()) != "OK (0 row(s), 4ms)" {
 			t.Fatalf("unexpected empty result summary: %q", out.String())
 		}

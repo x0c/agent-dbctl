@@ -1567,14 +1567,6 @@ func normalizeExecFormat(raw string) (string, error) {
 	}
 }
 
-func renderExecOutcome(ic IOContext, resp types.ExecResponse, outPath string, forceOut bool, meta types.Meta) int {
-	return renderExecOutcomeWithOpts(ic, resp, execRenderOpts{
-		outPath:  outPath,
-		forceOut: forceOut,
-		format:   "auto",
-	}, meta)
-}
-
 func buildCompactExecOutcome(resp types.ExecResponse, format string) types.ExecCompactOutcome {
 	out := types.ExecCompactOutcome{
 		OperationID:     resp.OperationID,
