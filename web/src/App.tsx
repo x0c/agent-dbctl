@@ -22,7 +22,7 @@ import {
   toast,
 } from '@x0c/ui'
 import { Cpu, Database, KeyRound, Languages, LogOut, ScrollText, Search, ShieldAlert, ShieldCheck } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import {
   AuthRequiredError,
   api,
@@ -32,12 +32,14 @@ import {
   type DisplayCatalog,
   type PublicAuthInfo,
 } from './api'
-import { AccessTab } from './components/AccessTab'
-import { ApprovalsTab } from './components/ApprovalsTab'
-import { AuditTab } from './components/AuditTab'
-import { CatalogTab, type CatalogSubTab } from './components/CatalogTab'
-import { DeviceAuthView } from './components/DeviceAuthView'
-import { DriversTab } from './components/DriversTab'
+import type { CatalogSubTab } from './components/CatalogTab'
+
+const AccessTab = lazy(() => import('./components/AccessTab').then((m) => ({ default: m.AccessTab })))
+const ApprovalsTab = lazy(() => import('./components/ApprovalsTab').then((m) => ({ default: m.ApprovalsTab })))
+const AuditTab = lazy(() => import('./components/AuditTab').then((m) => ({ default: m.AuditTab })))
+const CatalogTab = lazy(() => import('./components/CatalogTab').then((m) => ({ default: m.CatalogTab })))
+const DeviceAuthView = lazy(() => import('./components/DeviceAuthView').then((m) => ({ default: m.DeviceAuthView })))
+const DriversTab = lazy(() => import('./components/DriversTab').then((m) => ({ default: m.DriversTab })))
 import { FocusedApprovalView } from './components/FocusedApprovalView'
 import { LoginView } from './components/LoginView'
 import { PoliciesTab, type PoliciesSubTab } from './components/PoliciesTab'
@@ -268,6 +270,7 @@ export function App() {
   if (deviceViewOpen) {
     return (
       <>
+        <Suspense fallback={null}>
         <DeviceAuthView
           initialUserCode={initialLink.deviceUserCode}
           userEmail={bootstrap?.current_user?.email}
@@ -276,6 +279,7 @@ export function App() {
             setDeviceViewOpen(false)
           }}
         />
+        </Suspense>
         <Toaster />
       </>
     )
@@ -514,6 +518,7 @@ export function App() {
           )
         ) : (
           <>
+            <Suspense fallback={null}>
             {tab === 'approvals' && (
               <ApprovalsTab
                 catalog={catalog}
@@ -548,6 +553,7 @@ export function App() {
             {tab === 'access' && isServerMode && bootstrap.current_user && (
               <AccessTab currentUser={bootstrap.current_user} />
             )}
+            </Suspense>
           </>
         )}
       </AppFrame>
