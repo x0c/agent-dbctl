@@ -211,7 +211,7 @@ export function ApprovalsTab({
         >
           {showQueueRail && (
             <Panel title={t('approvals.queueTitle', { count: items.length })} flush className="overflow-hidden">
-              <div className="divide-y divide-border lg:max-h-[calc(100vh-220px)] lg:overflow-y-auto">
+              <div className="divide-y divide-border lg:max-h-[calc(100dvh-220px)] lg:overflow-y-auto">
                 {items.map((app) => {
                   const active = selected?.id === app.id
                   const preview = app.reason || app.query_text.replace(/\s+/g, ' ').trim()
