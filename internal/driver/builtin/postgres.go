@@ -21,7 +21,11 @@ import (
 	"github.com/x0c/agent-dbctl/internal/types"
 )
 
-var pgExplainRowsRe = regexp.MustCompile(`rows=(\d+)`)
+var (
+	pgExplainRowsRe = regexp.MustCompile(`rows=(\d+)`)
+	pgExplainCostRe = regexp.MustCompile(`cost=\d+(?:\.\d+)?\.\.(\d+(?:\.\d+)?)`)
+	pgTextCatalogRe = regexp.MustCompile(`(?i)\bSEQ(?:UENTIAL)?\s+SCAN\s+ON\s+(?:pg_catalog\.|information_schema\.|pg_[a-z0-9_]+)`)
+)
 
 // PostgresDriver implements PostgreSQL (and PG-wire compatible engines) using pure-Go pgx/v5.
 type PostgresDriver struct{}
@@ -293,14 +297,28 @@ func (c *postgresConn) preflightPGText(ctx context.Context, raw string, report *
 }
 
 func walkPGPlan(node map[string]any, report *types.PreflightReport) {
+	planRows, hasRows := asFloat64(node["Plan Rows"])
+	totalCost, hasCost := asFloat64(node["Total Cost"])
 	if nt, ok := node["Node Type"].(string); ok {
 		upper := strings.ToUpper(strings.TrimSpace(nt))
-		if (upper == "SEQ SCAN" || upper == "PARALLEL SEQ SCAN" || upper == "FOREIGN SCAN") && !isPGCatalogNode(node) {
-			report.FullScan = true
+		switch upper {
+		case "PARALLEL SEQ SCAN", "FOREIGN SCAN":
+			if !isPGCatalogNode(node) {
+				report.FullScan = true
+			}
+		case "SEQ SCAN":
+			if !isPGCatalogNode(node) {
+				small := hasRows && hasCost &&
+					planRows >= 0 && planRows <= float64(types.SmallTableScanMaxRows) &&
+					totalCost >= 0 && totalCost <= pgSmallTableMaxTotalCost
+				if !small {
+					report.FullScan = true
+				}
+			}
 		}
 	}
-	if rows, ok := node["Plan Rows"].(float64); ok && int64(rows) > report.EstimatedRows {
-		report.EstimatedRows = int64(rows)
+	if hasRows && int64(planRows) > report.EstimatedRows {
+		report.EstimatedRows = int64(planRows)
 	}
 	if children, ok := node["Plans"].([]any); ok {
 		for _, ch := range children {
@@ -330,12 +348,35 @@ func isPGCatalogNode(node map[string]any) bool {
 func parsePGTextPlan(lines []string, report *types.PreflightReport) {
 	for _, line := range lines {
 		upper := strings.ToUpper(line)
-		if strings.Contains(upper, "SEQ SCAN") || strings.Contains(upper, "SEQUENTIAL SCAN") || strings.Contains(upper, "FOREIGN SCAN") {
-			report.FullScan = true
-		}
+		var lineRows int64
+		hasRows := false
 		if m := pgExplainRowsRe.FindStringSubmatch(line); len(m) == 2 {
-			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > report.EstimatedRows {
-				report.EstimatedRows = n
+			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				lineRows = n
+				hasRows = true
+				if n > report.EstimatedRows {
+					report.EstimatedRows = n
+				}
+			}
+		}
+		var lineCost float64
+		hasCost := false
+		if m := pgExplainCostRe.FindStringSubmatch(line); len(m) == 2 {
+			if c, err := strconv.ParseFloat(m[1], 64); err == nil {
+				lineCost = c
+				hasCost = true
+			}
+		}
+		if strings.Contains(upper, "PARALLEL SEQ SCAN") || strings.Contains(upper, "FOREIGN SCAN") {
+			report.FullScan = true
+		} else if strings.Contains(upper, "SEQ SCAN") || strings.Contains(upper, "SEQUENTIAL SCAN") {
+			if !pgTextCatalogRe.MatchString(line) {
+				small := hasRows && hasCost &&
+					lineRows >= 0 && lineRows <= types.SmallTableScanMaxRows &&
+					lineCost >= 0 && lineCost <= pgSmallTableMaxTotalCost
+				if !small {
+					report.FullScan = true
+				}
 			}
 		}
 	}

@@ -30,6 +30,10 @@ const (
 	ScanReadRequireApproval ScanReadMode = "require_approval"
 )
 
+// SmallTableScanMaxRows is the cross-engine row ceiling below which a verified
+// low-cost table scan is treated as a safe small-table read rather than a dangerous full scan.
+const SmallTableScanMaxRows int64 = 1000
+
 // GlobalSecurityConfig holds machine-wide security guardrails and hard ceilings.
 type GlobalSecurityConfig struct {
 	ExecTimeoutSec            int    `json:"exec_timeout_sec"`

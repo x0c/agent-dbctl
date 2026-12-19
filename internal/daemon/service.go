@@ -1057,7 +1057,7 @@ func (s *Service) Execute(ctx context.Context, req types.ExecRequest) (types.Exe
 
 	canPreflightWrite := !cls.IsReadOnly && cls.RiskLevel == types.RiskWrite && driver.CanPreflightSQL(cls) &&
 		(!eff.ProdReadOnlyFreeze || eff.SafetyTier != types.SafetyTierStrict)
-	needAutoPreflight := (cls.IsReadOnly && ((eff.SafetyTier != types.SafetyTierYOLO && cls.RiskLevel == types.RiskSafeRead) || policy.HasPreflightPatternRule(eff.PatternRules))) ||
+	needAutoPreflight := (cls.IsReadOnly && ((eff.SafetyTier != types.SafetyTierYOLO && (cls.RiskLevel == types.RiskSafeRead || policy.IsScanOnlyHighCostRead(cls))) || policy.HasPreflightPatternRule(eff.PatternRules))) ||
 		(canPreflightWrite && eff.SafetyTier != types.SafetyTierYOLO && eff.RequireApprovalOnWrite)
 	if req.Preflight || needAutoPreflight {
 		pfCtx, cancel := context.WithTimeout(ctx, time.Duration(minPositive(req.TimeoutSec, eff.ExecTimeoutSec))*time.Second)

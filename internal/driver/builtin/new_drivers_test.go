@@ -1347,3 +1347,65 @@ func TestDamengInvalidSchemaHelper(t *testing.T) {
 		t.Fatal("nil error must return false")
 	}
 }
+func TestCrossEngineSmallTableVsSelectiveFullScan(t *testing.T) {
+	// ClickHouse: EXPLAIN ESTIMATE with small row count exempts FullScan; without estimate fails closed.
+	chSmall := &types.PreflightReport{}
+	hasEst := parseClickHouseEstimatePlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "database"}, {Name: "table"}, {Name: "parts"}, {Name: "rows"}, {Name: "marks"}},
+		Rows:    [][]any{{"analytics", "migrations", int64(1), int64(25), int64(1)}},
+	}, chSmall)
+	parseClickHousePlanLinesWithEstimate([]string{
+		"ReadFromMergeTree (analytics.migrations)",
+		"  ReadType: Default",
+	}, chSmall, hasEst)
+	if chSmall.FullScan || chSmall.EstimatedRows != 25 {
+		t.Fatalf("expected ClickHouse small estimated table (25 rows) to exempt FullScan, got %+v", chSmall)
+	}
+
+	// MSSQL: small table with low TotalSubtreeCost exempts; selective high-cost stays FullScan=true.
+	msSmall := &types.PreflightReport{}
+	parseMSSQLShowplan(&types.ExecResult{
+		Columns: []types.Column{{Name: "StmtText"}, {Name: "PhysicalOp"}, {Name: "EstimateRows"}, {Name: "TotalSubtreeCost"}},
+		Rows:    [][]any{{"  |--Table Scan(OBJECT:([app].[dbo].[migrations]))", "Table Scan", float64(20), float64(0.0033)}},
+	}, msSmall)
+	if msSmall.FullScan || msSmall.EstimatedRows != 20 {
+		t.Fatalf("expected MSSQL small table scan to exempt FullScan, got %+v", msSmall)
+	}
+	msSelective := &types.PreflightReport{}
+	parseMSSQLShowplan(&types.ExecResult{
+		Columns: []types.Column{{Name: "StmtText"}, {Name: "PhysicalOp"}, {Name: "EstimateRows"}, {Name: "TotalSubtreeCost"}},
+		Rows:    [][]any{{"  |--Table Scan(OBJECT:([app].[dbo].[huge_orders]))", "Table Scan", float64(2), float64(12.5)}},
+	}, msSelective)
+	if !msSelective.FullScan {
+		t.Fatalf("expected MSSQL selective high-cost Table Scan to remain FullScan=true, got %+v", msSelective)
+	}
+
+	// Oracle: small table with low Cost exempts; selective high-cost stays FullScan=true.
+	oraSmall := &types.PreflightReport{}
+	parseOracleXPlan([]string{
+		"|   0 | SELECT STATEMENT  |            |    12 |   240 |     3   (0)| 00:00:01 |",
+		"|*  1 |  TABLE ACCESS FULL| MIGRATIONS |    12 |   240 |     3   (0)| 00:00:01 |",
+	}, oraSmall)
+	if oraSmall.FullScan || oraSmall.EstimatedRows != 12 {
+		t.Fatalf("expected Oracle small table scan to exempt FullScan, got %+v", oraSmall)
+	}
+	oraSelective := &types.PreflightReport{}
+	parseOracleXPlan([]string{
+		"|*  1 |  TABLE ACCESS FULL| BIG_ORDERS |     2 |    40 |   420   (0)| 00:00:01 |",
+	}, oraSelective)
+	if !oraSelective.FullScan {
+		t.Fatalf("expected Oracle selective high-cost TABLE ACCESS FULL to remain FullScan=true, got %+v", oraSelective)
+	}
+
+	// Dameng: small table with low cost+rows exempts; selective high-cost stays FullScan=true.
+	dmSmall := &types.PreflightReport{}
+	parseDamengExplainLines([]string{"1   #CSCN2: [1, 12, 64]; INDEX33555510(MIGRATIONS)"}, dmSmall)
+	if dmSmall.FullScan || dmSmall.EstimatedRows != 12 {
+		t.Fatalf("expected Dameng small table CSCN2 to exempt FullScan, got %+v", dmSmall)
+	}
+	dmSelective := &types.PreflightReport{}
+	parseDamengExplainLines([]string{"1   #CSCN2: [120, 2, 64]; INDEX33555510(BIG_ORDERS)"}, dmSelective)
+	if !dmSelective.FullScan {
+		t.Fatalf("expected Dameng selective high-cost CSCN2 to remain FullScan=true, got %+v", dmSelective)
+	}
+}

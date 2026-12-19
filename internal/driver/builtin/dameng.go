@@ -22,7 +22,10 @@ import (
 	"github.com/x0c/agent-dbctl/internal/types"
 )
 
-var dmExplainTripleRe = regexp.MustCompile(`\[\s*\d+\s*,\s*(\d+)\s*,\s*\d+\s*\]`)
+var (
+	dmExplainTripleRe = regexp.MustCompile(`\[\s*(\d+)\s*,\s*(\d+)\s*,\s*\d+\s*\]`)
+	dmExplainKVRe     = regexp.MustCompile(`\[rows=(\d+),\s*cost=(\d+)\]`)
+)
 
 // damengDialSlotPool bounds entries registered with dm.RegisterDialContext so repeated
 // tunneled connections never grow the driver's global map unboundedly.
@@ -500,16 +503,43 @@ func collectDamengPlanRows(rows *sql.Rows) ([]string, int64) {
 func parseDamengExplainLines(lines []string, report *types.PreflightReport) {
 	for _, line := range lines {
 		upper := strings.ToUpper(line)
+		var lineRows, lineCost int64
+		hasRows, hasCost := false, false
+		if m := dmExplainTripleRe.FindStringSubmatch(line); len(m) == 3 {
+			if c, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				lineCost = c
+				hasCost = true
+			}
+			if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
+				lineRows = n
+				hasRows = true
+				if n > report.EstimatedRows {
+					report.EstimatedRows = n
+				}
+			}
+		} else if m := dmExplainKVRe.FindStringSubmatch(line); len(m) == 3 {
+			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				lineRows = n
+				hasRows = true
+				if n > report.EstimatedRows {
+					report.EstimatedRows = n
+				}
+			}
+			if c, err := strconv.ParseInt(m[2], 10, 64); err == nil {
+				lineCost = c
+				hasCost = true
+			}
+		}
 		if strings.Contains(upper, "CSCN2") ||
 			strings.Contains(upper, "CSCN") ||
 			strings.Contains(upper, "SSCN") ||
 			strings.Contains(upper, "TABLE ACCESS FULL") ||
 			strings.Contains(upper, "INDEX FULL SCAN") {
-			report.FullScan = true
-		}
-		if m := dmExplainTripleRe.FindStringSubmatch(line); len(m) == 2 {
-			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > report.EstimatedRows {
-				report.EstimatedRows = n
+			small := hasRows && hasCost &&
+				lineRows >= 0 && lineRows <= types.SmallTableScanMaxRows &&
+				lineCost >= 0 && lineCost <= damengSmallTableMaxCost
+			if !small {
+				report.FullScan = true
 			}
 		}
 	}

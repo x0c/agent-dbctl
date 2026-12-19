@@ -19,7 +19,10 @@ import (
 	"github.com/x0c/agent-dbctl/internal/types"
 )
 
-var oracleXPlanRowsRe = regexp.MustCompile(`\|\s*\d+\s*\|[^|]+\|[^|]*\|\s*(\d+)\s*([KkMm]?)\s*\|`)
+var (
+	oracleXPlanRowsRe    = regexp.MustCompile(`\|\s*\*?\s*\d+\s*\|[^|]+\|[^|]*\|\s*(\d+)\s*([KkMm]?)\s*\|`)
+	oracleXPlanRowCostRe = regexp.MustCompile(`\|\s*\*?\s*\d+\s*\|[^|]+\|[^|]*\|\s*(\d+)\s*([KkMm]?)\s*\|[^|]*\|\s*(\d+)\s*(?:\(\d+\))?\s*\|`)
+)
 
 // OracleDriver implements Oracle Database thin-mode support using pure-Go go-ora/v2.
 type OracleDriver struct{}
@@ -241,22 +244,50 @@ func (c *oracleConn) Preflight(ctx context.Context, raw string, _ driver.Preflig
 }
 
 func parseOracleXPlan(lines []string, report *types.PreflightReport) {
+	scaleRows := func(rawNum, unit string) (int64, bool) {
+		n, err := strconv.ParseInt(rawNum, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		switch strings.ToUpper(unit) {
+		case "K":
+			n *= 1000
+		case "M":
+			n *= 1000000
+		}
+		return n, true
+	}
 	for _, line := range lines {
 		upper := strings.ToUpper(line)
-		if strings.Contains(upper, "TABLE ACCESS FULL") || strings.Contains(upper, "INDEX FULL SCAN") {
-			report.FullScan = true
-		}
-		if m := oracleXPlanRowsRe.FindStringSubmatch(line); len(m) == 3 {
-			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-				switch strings.ToUpper(m[2]) {
-				case "K":
-					n *= 1000
-				case "M":
-					n *= 1000000
-				}
+		var lineRows, lineCost int64
+		hasRows, hasCost := false, false
+		if m := oracleXPlanRowCostRe.FindStringSubmatch(line); len(m) == 4 {
+			if n, ok := scaleRows(m[1], m[2]); ok {
+				lineRows = n
+				hasRows = true
 				if n > report.EstimatedRows {
 					report.EstimatedRows = n
 				}
+			}
+			if c, err := strconv.ParseInt(m[3], 10, 64); err == nil {
+				lineCost = c
+				hasCost = true
+			}
+		} else if m := oracleXPlanRowsRe.FindStringSubmatch(line); len(m) == 3 {
+			if n, ok := scaleRows(m[1], m[2]); ok {
+				lineRows = n
+				hasRows = true
+				if n > report.EstimatedRows {
+					report.EstimatedRows = n
+				}
+			}
+		}
+		if strings.Contains(upper, "TABLE ACCESS FULL") || strings.Contains(upper, "INDEX FULL SCAN") {
+			small := hasRows && hasCost &&
+				lineRows >= 0 && lineRows <= types.SmallTableScanMaxRows &&
+				lineCost >= 0 && lineCost <= oracleSmallTableMaxCost
+			if !small {
+				report.FullScan = true
 			}
 		}
 	}

@@ -271,7 +271,7 @@ func parseMSSQLShowplan(res *types.ExecResult, report *types.PreflightReport) {
 	if res == nil {
 		return
 	}
-	stmtIdx, opIdx, estIdx := -1, -1, -1
+	stmtIdx, opIdx, estIdx, costIdx := -1, -1, -1, -1
 	for i, c := range res.Columns {
 		switch strings.ToLower(c.Name) {
 		case "stmttext":
@@ -280,16 +280,19 @@ func parseMSSQLShowplan(res *types.ExecResult, report *types.PreflightReport) {
 			opIdx = i
 		case "estimaterows":
 			estIdx = i
+		case "totalsubtreecost":
+			costIdx = i
 		}
 	}
 	var lines []string
 	for _, row := range res.Rows {
+		isScan := false
 		if stmtIdx >= 0 && stmtIdx < len(row) {
 			if s, ok := row[stmtIdx].(string); ok && strings.TrimSpace(s) != "" {
 				lines = append(lines, strings.TrimSpace(s))
 				upper := strings.ToUpper(s)
 				if strings.Contains(upper, "TABLE SCAN") || strings.Contains(upper, "CLUSTERED INDEX SCAN") {
-					report.FullScan = true
+					isScan = true
 				}
 			}
 		} else if len(row) > 0 {
@@ -297,7 +300,7 @@ func parseMSSQLShowplan(res *types.ExecResult, report *types.PreflightReport) {
 				lines = append(lines, strings.TrimSpace(s))
 				upper := strings.ToUpper(s)
 				if strings.Contains(upper, "TABLE SCAN") || strings.Contains(upper, "CLUSTERED INDEX SCAN") {
-					report.FullScan = true
+					isScan = true
 				}
 			}
 		}
@@ -305,13 +308,35 @@ func parseMSSQLShowplan(res *types.ExecResult, report *types.PreflightReport) {
 			if s, ok := row[opIdx].(string); ok {
 				upper := strings.ToUpper(s)
 				if strings.Contains(upper, "TABLE SCAN") || strings.Contains(upper, "CLUSTERED INDEX SCAN") {
-					report.FullScan = true
+					isScan = true
 				}
 			}
 		}
+		var rowEst int64
+		hasRowEst := false
 		if estIdx >= 0 && estIdx < len(row) {
-			if n, ok := asInt64(row[estIdx]); ok && n > report.EstimatedRows {
-				report.EstimatedRows = n
+			if n, ok := asInt64(row[estIdx]); ok {
+				rowEst = n
+				hasRowEst = true
+				if n > report.EstimatedRows {
+					report.EstimatedRows = n
+				}
+			}
+		}
+		var rowCost float64
+		hasRowCost := false
+		if costIdx >= 0 && costIdx < len(row) {
+			if c, ok := asFloat64(row[costIdx]); ok {
+				rowCost = c
+				hasRowCost = true
+			}
+		}
+		if isScan {
+			small := hasRowEst && hasRowCost &&
+				rowEst >= 0 && rowEst <= types.SmallTableScanMaxRows &&
+				rowCost >= 0 && rowCost <= mssqlSmallTableMaxCost
+			if !small {
+				report.FullScan = true
 			}
 		}
 	}

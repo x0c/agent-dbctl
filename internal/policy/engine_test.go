@@ -325,3 +325,95 @@ func TestScanReadModeModes(t *testing.T) {
 		t.Fatalf("expected direct DecisionAllow under scan_read_mode=allow, got %+v", evAllow)
 	}
 }
+func TestScanOnlyHighCostReadSmallTableVerification(t *testing.T) {
+	global := types.GlobalSecurityConfig{
+		ExecTimeoutSec: 15,
+		MaxRows:        200,
+		ExplainMaxRows: 100000,
+	}
+	prodEnv := &types.Environment{Code: "prod", SafetyTier: types.SafetyTierStrict}
+	tgt := types.Target{ID: "t1", Ref: "grove/prod/main", EnvironmentCode: "prod", Status: types.TargetActive}
+	eff := policy.ResolveEffectivePolicy(global, prodEnv, nil, tgt, nil)
+
+	scanOnlyCls := types.Classification{
+		RiskLevel:      types.RiskHighCostRead,
+		IsReadOnly:     true,
+		StatementCount: 1,
+		RiskFlags:      []string{"missing_where", "missing_limit"},
+	}
+	smallPF := &types.PreflightReport{
+		Supported:     true,
+		Executed:      false,
+		FullScan:      false,
+		EstimatedRows: 12,
+	}
+
+	// Verified small table -> allow directly without approval.
+	evAllow := policy.Evaluate(tgt, eff, scanOnlyCls, smallPF)
+	if evAllow.Decision != types.DecisionAllow {
+		t.Fatalf("expected verified small-table scan-only high_cost_read to allow, got %+v", evAllow)
+	}
+
+	// Fail-closed cases: nil preflight (dry-run), FullScan=true, EstimatedRows=0 (no row estimate), >1000 rows, warnings.
+	failClosedCases := []struct {
+		name string
+		pf   *types.PreflightReport
+	}{
+		{"dry_run_nil", nil},
+		{"unsupported", &types.PreflightReport{Supported: false, EstimatedRows: 12}},
+		{"full_scan_true", &types.PreflightReport{Supported: true, FullScan: true, EstimatedRows: 12}},
+		{"unknown_zero_rows", &types.PreflightReport{Supported: true, FullScan: false, EstimatedRows: 0}},
+		{"above_small_cap", &types.PreflightReport{Supported: true, FullScan: false, EstimatedRows: 1500}},
+		{"explain_warning", &types.PreflightReport{Supported: true, FullScan: false, EstimatedRows: 12, Warnings: []string{"EXPLAIN failed"}}},
+	}
+	for _, tc := range failClosedCases {
+		ev := policy.Evaluate(tgt, eff, scanOnlyCls, tc.pf)
+		if ev.Decision != types.DecisionRequireApproval {
+			t.Fatalf("%s: expected require_approval, got %+v", tc.name, ev)
+		}
+	}
+
+	// Non-scan hazards must NEVER be downgraded even if EXPLAIN reports 1 row and FullScan=false.
+	dangerousFlags := []string{
+		"locking_read",
+		"recursive_cte",
+		"connect_by",
+		"cross_join",
+		"implicit_cross_join",
+		"order_by_random",
+		"deep_offset",
+		"sql_calc_found_rows",
+		"high_cost_function",
+		"pragma_high_cost",
+		"explain_dml",
+	}
+	for _, flag := range dangerousFlags {
+		dangerCls := types.Classification{
+			RiskLevel:      types.RiskHighCostRead,
+			IsReadOnly:     true,
+			StatementCount: 1,
+			RiskFlags:      []string{flag},
+		}
+		ev := policy.Evaluate(tgt, eff, dangerCls, smallPF)
+		if ev.Decision != types.DecisionRequireApproval {
+			t.Fatalf("flag %s must remain require_approval even with small preflight, got %+v", flag, ev)
+		}
+	}
+
+	// Custom RiskPatternRule still overrides and requires approval.
+	effWithRule := eff
+	effWithRule.PatternRules = []types.RiskPatternRule{{
+		ID:      "r1",
+		Name:    "block-no-where",
+		Enabled: true,
+		Action:  types.PatternActionRequireApproval,
+		Condition: types.PatternCondition{
+			Type:   types.MatcherRiskFlag,
+			Values: []string{"missing_where"},
+		},
+	}}
+	evRule := policy.EvaluateQuery(tgt, effWithRule, scanOnlyCls, smallPF, "SELECT version FROM schema_migrations ORDER BY version")
+	if evRule.Decision != types.DecisionRequireApproval {
+		t.Fatalf("expected custom RiskPatternRule to enforce require_approval, got %+v", evRule)
+	}
+}

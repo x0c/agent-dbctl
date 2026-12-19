@@ -319,7 +319,11 @@ func EvaluateQuery(
 			}
 		}
 	case types.RiskHighCostRead:
-		if eff.RequireApprovalOnHighCostRead {
+		if isSmallTablePreflightVerified(eff, cls, preflight) {
+			if !eff.AllowSafeRead {
+				reasons = append(reasons, "safe_read_requires_approval")
+			}
+		} else if eff.RequireApprovalOnHighCostRead {
 			reasons = append(reasons, "high_cost_read")
 			reasons = append(reasons, cls.RiskFlags...)
 		}
@@ -423,4 +427,39 @@ func scanReadSeverity(mode types.ScanReadMode) int {
 	default:
 		return 0
 	}
+}
+
+// IsScanOnlyHighCostRead reports whether a read-only high_cost_read classification
+// was escalated solely by missing WHERE/LIMIT or unbounded table-scan heuristics,
+// with no locking, recursive CTE, CONNECT BY, cross join, random sort, deep offset,
+// or dangerous/high-cost function flags.
+func IsScanOnlyHighCostRead(cls types.Classification) bool {
+	if !cls.IsReadOnly || cls.RiskLevel != types.RiskHighCostRead || cls.StatementCount != 1 || len(cls.RiskFlags) == 0 {
+		return false
+	}
+	for _, f := range cls.RiskFlags {
+		switch f {
+		case "missing_where", "missing_limit", "select_star_no_where", "table_full_scan":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isSmallTablePreflightVerified(eff types.EffectivePolicy, cls types.Classification, preflight *types.PreflightReport) bool {
+	if !IsScanOnlyHighCostRead(cls) || preflight == nil {
+		return false
+	}
+	if !preflight.Supported || len(preflight.Warnings) > 0 || preflight.FullScan {
+		return false
+	}
+	if preflight.EstimatedRows <= 0 || preflight.EstimatedRows > types.SmallTableScanMaxRows {
+		return false
+	}
+	if eff.ExplainMaxRows > 0 && preflight.EstimatedRows > eff.ExplainMaxRows {
+		return false
+	}
+	return true
 }

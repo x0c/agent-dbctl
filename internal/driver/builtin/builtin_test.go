@@ -224,14 +224,47 @@ func TestMySQLMultiVersionConfigAndPlans(t *testing.T) {
 		t.Fatalf("expected MariaDB full scan 5432, got %+v", rMaria)
 	}
 
-	// TiDB / MySQL 5.5 tabular EXPLAIN fallback
+	// TiDB / MySQL 5.5 tabular EXPLAIN fallback (large table stays FullScan=true)
 	rTab := &types.PreflightReport{}
 	parseMySQLTabularPlan(&types.ExecResult{
 		Columns: []types.Column{{Name: "id"}, {Name: "estRows"}},
-		Rows:    [][]any{{"TableFullScan_5", "777.00"}},
+		Rows:    [][]any{{"TableFullScan_5", "7770.00"}},
 	}, rTab)
-	if !rTab.FullScan || rTab.EstimatedRows != 777 {
-		t.Fatalf("expected TiDB tabular full scan 777, got %+v", rTab)
+	if !rTab.FullScan || rTab.EstimatedRows != 7770 {
+		t.Fatalf("expected TiDB tabular full scan 7770, got %+v", rTab)
+	}
+
+	// Small-table MySQL/TiDB scans (<= 1000 pre-filter rows) exempt; missing rows fail closed.
+	rSmallTab := &types.PreflightReport{}
+	parseMySQLTabularPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "id"}, {Name: "estRows"}},
+		Rows:    [][]any{{"TableFullScan_5", "50.00"}},
+	}, rSmallTab)
+	if rSmallTab.FullScan || rSmallTab.EstimatedRows != 50 {
+		t.Fatalf("expected small TiDB table scan (50 rows) to exempt FullScan, got %+v", rSmallTab)
+	}
+	rSmallJSON := &types.PreflightReport{}
+	walkMySQLPlan(map[string]any{
+		"query_block": map[string]any{
+			"table": map[string]any{
+				"access_type":            "ALL",
+				"rows_examined_per_scan": float64(12),
+			},
+		},
+	}, rSmallJSON)
+	if rSmallJSON.FullScan || rSmallJSON.EstimatedRows != 12 {
+		t.Fatalf("expected small MySQL JSON table scan (12 rows) to exempt FullScan, got %+v", rSmallJSON)
+	}
+	rMissingRows := &types.PreflightReport{}
+	walkMySQLPlan(map[string]any{
+		"query_block": map[string]any{
+			"table": map[string]any{
+				"access_type": "ALL",
+			},
+		},
+	}, rMissingRows)
+	if !rMissingRows.FullScan {
+		t.Fatalf("expected MySQL ALL scan without row estimate to fail closed, got %+v", rMissingRows)
 	}
 }
 
@@ -776,5 +809,87 @@ func TestSQLiteSchemaReturningAndDMLPreflight(t *testing.T) {
 	pfFull, err := roConn.Preflight(ctx, "DELETE FROM orders WHERE status = 'pending'", driver.PreflightOpts{})
 	if err != nil || !pfFull.Supported || pfFull.Executed || !pfFull.FullScan {
 		t.Fatalf("expected unindexed DML preflight full_scan=true, got %+v err=%v", pfFull, err)
+	}
+}
+func TestPGSmallTableVsLargeAndSelectiveSeqScan(t *testing.T) {
+	// 1. Small table Seq Scan (low Plan Rows + low Total Cost) -> FullScan=false
+	smallRep := &types.PreflightReport{}
+	walkPGPlan(map[string]any{
+		"Node Type":     "Seq Scan",
+		"Relation Name": "billing_accounts",
+		"Plan Rows":     float64(2),
+		"Total Cost":    float64(4.14),
+	}, smallRep)
+	if smallRep.FullScan || smallRep.EstimatedRows != 2 {
+		t.Fatalf("expected small PG table Seq Scan to exempt FullScan, got %+v", smallRep)
+	}
+
+	// 2. Selective-filter Seq Scan on huge table (low Plan Rows, high Total Cost) -> FullScan=true
+	selectiveRep := &types.PreflightReport{}
+	walkPGPlan(map[string]any{
+		"Node Type":     "Seq Scan",
+		"Relation Name": "huge_events",
+		"Plan Rows":     float64(1),
+		"Total Cost":    float64(25000.0),
+	}, selectiveRep)
+	if !selectiveRep.FullScan {
+		t.Fatalf("expected selective-filter Seq Scan on huge table (high Total Cost) to remain FullScan=true, got %+v", selectiveRep)
+	}
+
+	// 3. Seq Scan missing Total Cost -> fail closed (FullScan=true)
+	noCostRep := &types.PreflightReport{}
+	walkPGPlan(map[string]any{
+		"Node Type":     "Seq Scan",
+		"Relation Name": "accounts",
+		"Plan Rows":     float64(5),
+	}, noCostRep)
+	if !noCostRep.FullScan {
+		t.Fatalf("expected Seq Scan missing Total Cost to fail closed, got %+v", noCostRep)
+	}
+
+	// 4. Parallel Seq Scan and Foreign Scan -> never exempted
+	for _, nt := range []string{"Parallel Seq Scan", "Foreign Scan"} {
+		r := &types.PreflightReport{}
+		walkPGPlan(map[string]any{
+			"Node Type":     nt,
+			"Relation Name": "remote_tbl",
+			"Plan Rows":     float64(5),
+			"Total Cost":    float64(10.0),
+		}, r)
+		if !r.FullScan {
+			t.Fatalf("expected %s to never be exempted, got %+v", nt, r)
+		}
+	}
+
+	// 5. Mixed join (1 small table + 1 large table) -> FullScan=true
+	mixedRep := &types.PreflightReport{}
+	walkPGPlan(map[string]any{
+		"Node Type":  "Hash Join",
+		"Plan Rows":  float64(10),
+		"Total Cost": float64(5000.0),
+		"Plans": []any{
+			map[string]any{"Node Type": "Seq Scan", "Relation Name": "small_cfg", "Plan Rows": float64(2), "Total Cost": float64(1.02)},
+			map[string]any{"Node Type": "Seq Scan", "Relation Name": "big_orders", "Plan Rows": float64(50000), "Total Cost": float64(4500.0)},
+		},
+	}, mixedRep)
+	if !mixedRep.FullScan {
+		t.Fatalf("expected mixed small+large join to keep FullScan=true, got %+v", mixedRep)
+	}
+
+	// 6. Text EXPLAIN: small table exempt, selective high-cost stays FullScan=true, pg_catalog exempt
+	txtSmall := &types.PreflightReport{}
+	parsePGTextPlan([]string{"Seq Scan on schema_migrations  (cost=0.00..1.10 rows=10 width=32)"}, txtSmall)
+	if txtSmall.FullScan || txtSmall.EstimatedRows != 10 {
+		t.Fatalf("expected small text Seq Scan to exempt FullScan, got %+v", txtSmall)
+	}
+	txtSelective := &types.PreflightReport{}
+	parsePGTextPlan([]string{"Seq Scan on big_events  (cost=0.00..18500.00 rows=2 width=32)"}, txtSelective)
+	if !txtSelective.FullScan {
+		t.Fatalf("expected high-cost text Seq Scan to stay FullScan=true, got %+v", txtSelective)
+	}
+	txtCatalog := &types.PreflightReport{}
+	parsePGTextPlan([]string{"Seq Scan on pg_class  (cost=0.00..350.00 rows=2000 width=64)"}, txtCatalog)
+	if txtCatalog.FullScan {
+		t.Fatalf("expected pg_class text Seq Scan to be catalog-exempt, got %+v", txtCatalog)
 	}
 }

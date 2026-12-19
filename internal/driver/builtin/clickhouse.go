@@ -298,11 +298,12 @@ func (c *clickhouseConn) Preflight(ctx context.Context, raw string, _ driver.Pre
 	defer stop()
 
 	// 1. Estimate rows/parts/marks via EXPLAIN ESTIMATE when available.
+	hasEstimate := false
 	estRows, estErr := c.db.QueryContext(qctx, "EXPLAIN ESTIMATE "+raw)
 	if estErr == nil {
 		defer func() { _ = estRows.Close() }()
 		if estRes, err := collectSQLRows(estRows, driver.ExecOpts{MaxRows: 100}); err == nil {
-			parseClickHouseEstimatePlan(estRes, report)
+			hasEstimate = parseClickHouseEstimatePlan(estRes, report)
 		}
 	}
 
@@ -326,14 +327,14 @@ func (c *clickhouseConn) Preflight(ctx context.Context, raw string, _ driver.Pre
 		}
 	}
 	if len(lines) > 0 {
-		parseClickHousePlanLines(lines, report)
+		parseClickHousePlanLinesWithEstimate(lines, report, hasEstimate)
 	}
 	return report, nil
 }
 
-func parseClickHouseEstimatePlan(res *types.ExecResult, report *types.PreflightReport) {
+func parseClickHouseEstimatePlan(res *types.ExecResult, report *types.PreflightReport) bool {
 	if res == nil {
-		return
+		return false
 	}
 	rowsIdx, marksIdx, partsIdx := -1, -1, -1
 	for i, c := range res.Columns {
@@ -347,10 +348,12 @@ func parseClickHouseEstimatePlan(res *types.ExecResult, report *types.PreflightR
 		}
 	}
 	var totalRows int64
+	hasEstimate := false
 	for _, r := range res.Rows {
 		if rowsIdx >= 0 && rowsIdx < len(r) {
 			if n, ok := asInt64(r[rowsIdx]); ok {
 				totalRows += n
+				hasEstimate = true
 			}
 		}
 	}
@@ -360,9 +363,14 @@ func parseClickHouseEstimatePlan(res *types.ExecResult, report *types.PreflightR
 	_ = marksIdx
 	_ = partsIdx
 	report.PlanRaw = res.Rows
+	return hasEstimate
 }
 
 func parseClickHousePlanLines(lines []string, report *types.PreflightReport) {
+	parseClickHousePlanLinesWithEstimate(lines, report, false)
+}
+
+func parseClickHousePlanLinesWithEstimate(lines []string, report *types.PreflightReport, hasEstimate bool) {
 	hasIndexPruning := false
 	hasMergeTreeRead := false
 	inIndexBlock := false
@@ -397,6 +405,9 @@ func parseClickHousePlanLines(lines []string, report *types.PreflightReport) {
 	}
 	if hasMergeTreeRead && !hasIndexPruning {
 		report.FullScan = true
+	}
+	if hasEstimate && report.FullScan && report.EstimatedRows >= 0 && report.EstimatedRows <= types.SmallTableScanMaxRows {
+		report.FullScan = false
 	}
 	if report.PlanRaw == nil {
 		report.PlanRaw = lines

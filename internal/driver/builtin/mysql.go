@@ -301,23 +301,38 @@ func (c *mysqlConn) preflightMySQLTabular(ctx context.Context, raw string, repor
 func walkMySQLPlan(v any, report *types.PreflightReport) {
 	switch x := v.(type) {
 	case map[string]any:
+		isScan := false
 		// MySQL 5.7/8.0/8.4 v1 & MariaDB JSON format.
 		if acc, ok := x["access_type"].(string); ok {
 			lower := strings.ToLower(strings.TrimSpace(acc))
 			if lower == "all" || lower == "table_scan" {
-				report.FullScan = true
+				isScan = true
 			}
 		}
 		// MySQL 8.4+ explain_json_format_version = 2 uses "operation": "Table scan on ...".
 		if op, ok := x["operation"].(string); ok {
 			if strings.Contains(strings.ToLower(op), "table scan") {
-				report.FullScan = true
+				isScan = true
 			}
 		}
 		// Check MySQL v1 ("rows_examined_per_scan"), MySQL 8.4 v2 ("estimated_rows"), and MariaDB ("rows").
+		// These fields reflect pre-filter rows examined for table-scan nodes.
+		var nodeRows int64
+		hasNodeRows := false
 		for _, key := range []string{"rows_examined_per_scan", "estimated_rows", "rows"} {
-			if rows, ok := asInt64(x[key]); ok && rows > report.EstimatedRows {
-				report.EstimatedRows = rows
+			if rows, ok := asInt64(x[key]); ok {
+				if !hasNodeRows || rows > nodeRows {
+					nodeRows = rows
+					hasNodeRows = true
+				}
+				if rows > report.EstimatedRows {
+					report.EstimatedRows = rows
+				}
+			}
+		}
+		if isScan {
+			if !(hasNodeRows && nodeRows >= 0 && nodeRows <= types.SmallTableScanMaxRows) {
+				report.FullScan = true
 			}
 		}
 		for _, child := range x {
@@ -348,21 +363,35 @@ func parseMySQLTabularPlan(res *types.ExecResult, report *types.PreflightReport)
 		}
 	}
 	for _, row := range res.Rows {
+		isScan := false
 		if typeIdx >= 0 && typeIdx < len(row) {
 			if s, ok := row[typeIdx].(string); ok && strings.EqualFold(strings.TrimSpace(s), "ALL") {
-				report.FullScan = true
+				isScan = true
 			}
 		}
 		if idIdx >= 0 && idIdx < len(row) {
 			if s, ok := row[idIdx].(string); ok && strings.Contains(strings.ToLower(s), "tablefullscan") {
-				report.FullScan = true
+				isScan = true
 			}
 		}
+		var rowEst int64
+		hasRowEst := false
 		for _, idx := range []int{rowsIdx, estRowsIdx} {
 			if idx >= 0 && idx < len(row) {
-				if n, ok := asInt64(row[idx]); ok && n > report.EstimatedRows {
-					report.EstimatedRows = n
+				if n, ok := asInt64(row[idx]); ok {
+					if !hasRowEst || n > rowEst {
+						rowEst = n
+						hasRowEst = true
+					}
+					if n > report.EstimatedRows {
+						report.EstimatedRows = n
+					}
 				}
+			}
+		}
+		if isScan {
+			if !(hasRowEst && rowEst >= 0 && rowEst <= types.SmallTableScanMaxRows) {
+				report.FullScan = true
 			}
 		}
 	}
