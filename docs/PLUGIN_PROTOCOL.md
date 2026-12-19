@@ -44,7 +44,7 @@ Plugins live under `<config_home>/plugins/<plugin-id>/`:
 
 ### Typed gRPC Service Contract (`driver.v2.DriverPlugin`)
 
-Defined in [proto/driver/v2/driver.proto](proto/driver/v2/driver.proto) (generated Go stubs in `internal/driver/plugin/v2pb`):
+Defined in [proto/driver/v2/driver.proto](../proto/driver/v2/driver.proto) (generated Go stubs in `internal/driver/plugin/v2pb`):
 
 - **Lossless `TypedValue` `oneof`**: Encodes `null`, `bool`, signed `int64`, unsigned `uint64`, `float64` (sanitizing `NaN`/`±Inf`), `string`, `bytes`, nested `ListValue`/`StructValue`, and fallback JSON bytes without `google.protobuf.Struct` `float64` precision loss on 64-bit integer keys above $2^{53}$.
 - `Metadata(Empty) -> DriverMetadata`: Reports engine name, family (`sql` | `document` | `kv` | `raw`), version, `host_api_version`, and capabilities.
@@ -58,7 +58,7 @@ Defined in [proto/driver/v2/driver.proto](proto/driver/v2/driver.proto) (generat
 
 ### Legacy `v1` Compatibility (`driver.v1.DriverPlugin`)
 
-Defined in [proto/driver/v1/driver.proto](proto/driver/v1/driver.proto) using `google.protobuf.Struct` for backward compatibility with `host_api_version: 1` plugins. Dual-mode plugins (such as `cmd/agent-dbctl-plugin-sqlite`) serve both `{1: GRPCPlugin, 2: GRPCPluginV2}` under `VersionedHandshake` and `VersionedPlugins`, while legacy `v1`-only binaries remain supported with `host_api_version: 1` (without lossless 64-bit integer typing or out-of-band `Cancel` RPC).
+Defined in [proto/driver/v1/driver.proto](../proto/driver/v1/driver.proto) using `google.protobuf.Struct` for backward compatibility with `host_api_version: 1` plugins. Dual-mode plugins (such as `cmd/agent-dbctl-plugin-sqlite`) serve both `{1: GRPCPlugin, 2: GRPCPluginV2}` under `VersionedHandshake` and `VersionedPlugins`, while legacy `v1`-only binaries remain supported with `host_api_version: 1` (without lossless 64-bit integer typing or out-of-band `Cancel` RPC).
 
 ---
 
