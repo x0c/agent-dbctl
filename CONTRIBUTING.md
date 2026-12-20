@@ -56,4 +56,4 @@ Local packaging remains independent of CI queues only for versions with a prerel
 python3 scripts/release.py --version vX.Y.Z-rc.1 --skip-ci-check
 ```
 
-`agent-dbctl` source code is [MIT licensed](LICENSE).
+`agent-dbctl` source code is [MITNC-1.0 licensed](LICENSE).

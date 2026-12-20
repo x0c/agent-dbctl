@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/x0c/agent-dbctl/releases/latest"><img src="https://img.shields.io/github/v/release/x0c/agent-dbctl" alt="Latest Release"></a>
   <a href="https://github.com/x0c/agent-dbctl/actions/workflows/ci.yml"><img src="https://github.com/x0c/agent-dbctl/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/x0c/agent-dbctl" alt="MIT License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 License"></a>
 </p>
 
 > **100% Local Execution · Zero Telemetry · Zero JVM · Keychain-Backed Credentials · Hash-Chained Audit**
@@ -218,7 +218,7 @@ agent-dbctl login --token-stdin
 
 ## License
 
-[MIT License](LICENSE)
+[MITNC-1.0 License](LICENSE)
 
 If `agent-dbctl` keeps your coding agents safely away from production accidents, consider starring the repository so it is easy to find later.
 

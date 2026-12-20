@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/x0c/agent-dbctl/releases/latest"><img src="https://img.shields.io/github/v/release/x0c/agent-dbctl" alt="Latest Release"></a>
   <a href="https://github.com/x0c/agent-dbctl/actions/workflows/ci.yml"><img src="https://github.com/x0c/agent-dbctl/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/x0c/agent-dbctl" alt="MIT License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 License"></a>
 </p>
 
 > **100% 本地运行 · 零遥测 · 零 JVM · 钥匙串托管凭据 · SHA-256 哈希链审计**
@@ -218,7 +218,7 @@ agent-dbctl login --token-stdin
 
 ## 许可证
 
-[MIT License](LICENSE)
+[MITNC-1.0 License](LICENSE)
 
 如果 `agent-dbctl` 帮你挡住了 Agent 对生产库的误操作，欢迎点个 Star 收藏，方便日后查找。
 
