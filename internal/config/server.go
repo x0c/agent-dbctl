@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -16,9 +17,13 @@ const (
 	EnvStoreDSN     = "AGENT_DBCTL_STORE_DSN"
 	EnvMasterKey    = "AGENT_DBCTL_MASTER_KEY"
 	EnvRedisURL     = "AGENT_DBCTL_REDIS_URL"
-	EnvOIDCSecret   = "AGENT_DBCTL_OIDC_SECRET"
-	EnvPublicURL    = "AGENT_DBCTL_PUBLIC_URL"
-	EnvListenAddr   = "AGENT_DBCTL_LISTEN_ADDR"
+	EnvOIDCSecret         = "AGENT_DBCTL_OIDC_SECRET"
+	EnvPublicURL          = "AGENT_DBCTL_PUBLIC_URL"
+	EnvListenAddr         = "AGENT_DBCTL_LISTEN_ADDR"
+	EnvApprovalListenAddr = "AGENT_DBCTL_APPROVAL_LISTEN_ADDR"
+	EnvApprovalPublicURL  = "AGENT_DBCTL_APPROVAL_PUBLIC_URL"
+	EnvNtfyURL            = "AGENT_DBCTL_NTFY_URL"
+	EnvNtfyToken          = "AGENT_DBCTL_NTFY_TOKEN"
 )
 
 // ServerConfig configures `agent-dbctl serve` for centralized C/S deployments.
@@ -36,11 +41,40 @@ type ServerConfig struct {
 	MinCLIVersion      string   `yaml:"min_cli_version" json:"min_cli_version"`
 	Replicas           int      `yaml:"replicas" json:"replicas"`
 
-	Storage    ServerStorageConfig    `yaml:"storage" json:"storage"`
-	PubSub     ServerPubSubConfig     `yaml:"pubsub" json:"pubsub"`
-	ResultSlot ServerResultSlotConfig `yaml:"result_slot" json:"result_slot"`
-	Secrets    ServerSecretsConfig    `yaml:"secrets" json:"secrets"`
-	Auth       ServerAuthConfig       `yaml:"auth" json:"auth"`
+	Storage         ServerStorageConfig         `yaml:"storage" json:"storage"`
+	PubSub          ServerPubSubConfig          `yaml:"pubsub" json:"pubsub"`
+	ResultSlot      ServerResultSlotConfig      `yaml:"result_slot" json:"result_slot"`
+	Secrets         ServerSecretsConfig         `yaml:"secrets" json:"secrets"`
+	Auth            ServerAuthConfig            `yaml:"auth" json:"auth"`
+	ApprovalSurface ServerApprovalSurfaceConfig `yaml:"approval_surface" json:"approval_surface"`
+	Notifications   ServerNotificationsConfig   `yaml:"notifications" json:"notifications"`
+}
+
+// ServerApprovalSurfaceConfig configures an optional isolated listener that serves only human approval UI/APIs.
+type ServerApprovalSurfaceConfig struct {
+	ListenAddr         string   `yaml:"listen_addr" json:"listen_addr"`
+	PublicURL          string   `yaml:"public_url" json:"public_url"`
+	AllowedHosts       []string `yaml:"allowed_hosts" json:"allowed_hosts"`
+	AllowLocalLogin    bool     `yaml:"allow_local_login" json:"allow_local_login"`
+	PreferApprovalURLs bool     `yaml:"prefer_approval_urls" json:"prefer_approval_urls"`
+}
+
+// Enabled reports whether the dedicated approval-only listener is configured.
+func (c ServerApprovalSurfaceConfig) Enabled() bool {
+	return strings.TrimSpace(c.ListenAddr) != ""
+}
+
+// EffectiveAllowedHosts returns normalized host[:port] entries allowed on the approval-only surface.
+func (c ServerApprovalSurfaceConfig) EffectiveAllowedHosts() []string {
+	return collectAllowedHosts(c.PublicURL, c.AllowedHosts)
+}
+
+// ServerNotificationsConfig configures optional out-of-band approval notification channels.
+type ServerNotificationsConfig struct {
+	NtfyURL      string `yaml:"ntfy_url" json:"ntfy_url"`
+	NtfyToken    string `yaml:"ntfy_token" json:"-"`
+	NtfyTokenEnv string `yaml:"ntfy_token_env" json:"ntfy_token_env"`
+	NtfyTimeout  string `yaml:"ntfy_timeout" json:"ntfy_timeout"`
 }
 
 // ServerStorageConfig configures SQLite WAL or PostgreSQL repository storage.
@@ -167,6 +201,25 @@ func LoadServerConfig(path string, paths Paths) (ServerConfig, error) {
 	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
 	if cfg.PublicURL == "" {
 		cfg.PublicURL = "http://" + cfg.ListenAddr
+	}
+	if v := strings.TrimSpace(os.Getenv(EnvApprovalListenAddr)); v != "" {
+		cfg.ApprovalSurface.ListenAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv(EnvApprovalPublicURL)); v != "" {
+		cfg.ApprovalSurface.PublicURL = v
+	}
+	cfg.ApprovalSurface.ListenAddr = strings.TrimSpace(cfg.ApprovalSurface.ListenAddr)
+	cfg.ApprovalSurface.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.ApprovalSurface.PublicURL), "/")
+	if v := strings.TrimSpace(os.Getenv(EnvNtfyURL)); v != "" {
+		cfg.Notifications.NtfyURL = v
+	}
+	cfg.Notifications.NtfyURL = strings.TrimSpace(cfg.Notifications.NtfyURL)
+	if cfg.Notifications.NtfyToken == "" {
+		if envName := strings.TrimSpace(cfg.Notifications.NtfyTokenEnv); envName != "" {
+			cfg.Notifications.NtfyToken = strings.TrimSpace(os.Getenv(envName))
+		} else {
+			cfg.Notifications.NtfyToken = strings.TrimSpace(os.Getenv(EnvNtfyToken))
+		}
 	}
 	if cfg.Storage.DSN == "" && cfg.Storage.DSNEnv != "" {
 		cfg.Storage.DSN = strings.TrimSpace(os.Getenv(cfg.Storage.DSNEnv))
@@ -296,11 +349,51 @@ func (c ServerConfig) Validate() error {
 			return fmt.Errorf("OIDC-only authentication requires at least one auth.oidc.admin_subjects entry for recovery")
 		}
 	}
+	if c.ApprovalSurface.ListenAddr != "" || c.ApprovalSurface.PublicURL != "" {
+		if strings.TrimSpace(c.ApprovalSurface.ListenAddr) == "" || strings.TrimSpace(c.ApprovalSurface.PublicURL) == "" {
+			return fmt.Errorf("approval_surface requires both listen_addr and public_url")
+		}
+		if strings.TrimSpace(c.ApprovalSurface.ListenAddr) == strings.TrimSpace(c.ListenAddr) {
+			_, port, err := net.SplitHostPort(strings.TrimSpace(c.ListenAddr))
+			if err != nil || port != "0" {
+				return fmt.Errorf("approval_surface.listen_addr must differ from listen_addr")
+			}
+		}
+		au, err := url.Parse(c.ApprovalSurface.PublicURL)
+		if err != nil || au.Scheme == "" || au.Host == "" {
+			return fmt.Errorf("invalid approval_surface.public_url %q", c.ApprovalSurface.PublicURL)
+		}
+		if au.Scheme != "https" && (au.Scheme != "http" || !IsLoopbackURL(c.ApprovalSurface.PublicURL)) {
+			return fmt.Errorf("approval_surface.public_url %q must use https:// for non-loopback hosts", c.ApprovalSurface.PublicURL)
+		}
+		if !c.Auth.OIDC.Enabled && !(c.ApprovalSurface.AllowLocalLogin && c.Auth.LocalLoginEnabled) {
+			return fmt.Errorf("approval_surface requires auth.oidc.enabled or both auth.local_login_enabled and approval_surface.allow_local_login")
+		}
+	}
+	if rawNtfy := strings.TrimSpace(c.Notifications.NtfyURL); rawNtfy != "" {
+		nu, err := url.Parse(rawNtfy)
+		if err != nil || nu.Scheme == "" || nu.Host == "" {
+			return fmt.Errorf("invalid notifications.ntfy_url %q", rawNtfy)
+		}
+		if nu.Scheme != "https" && (nu.Scheme != "http" || !IsLoopbackURL(rawNtfy)) {
+			return fmt.Errorf("notifications.ntfy_url %q must use https:// for non-loopback hosts", rawNtfy)
+		}
+		if rawTimeout := strings.TrimSpace(c.Notifications.NtfyTimeout); rawTimeout != "" {
+			d, err := time.ParseDuration(rawTimeout)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("invalid notifications.ntfy_timeout %q", rawTimeout)
+			}
+		}
+	}
 	return nil
 }
 
 // EffectiveAllowedHosts returns normalized host[:port] entries allowed on incoming Host headers.
 func (c ServerConfig) EffectiveAllowedHosts() []string {
+	return collectAllowedHosts(c.PublicURL, c.AllowedHosts)
+}
+
+func collectAllowedHosts(publicURL string, extras []string) []string {
 	seen := map[string]struct{}{}
 	var out []string
 	add := func(h string) {
@@ -314,11 +407,11 @@ func (c ServerConfig) EffectiveAllowedHosts() []string {
 		seen[h] = struct{}{}
 		out = append(out, h)
 	}
-	if u, err := url.Parse(c.PublicURL); err == nil {
+	if u, err := url.Parse(publicURL); err == nil {
 		add(u.Host)
 		add(u.Hostname())
 	}
-	for _, h := range c.AllowedHosts {
+	for _, h := range extras {
 		add(h)
 	}
 	return out

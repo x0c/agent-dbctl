@@ -149,6 +149,9 @@ func newServeCmd(ioCtx func() IOContext, version, commit string, exitCode *int) 
 			}
 			if !ic.JSONMode {
 				_, _ = fmt.Fprintf(ic.Stderr, "agent-dbctl server listening on %s (public_url=%s, mode=server)\n", srv.Addr(), cfg.PublicURL)
+				if appAddr := srv.ApprovalAddr(); appAddr != "" {
+					_, _ = fmt.Fprintf(ic.Stderr, "agent-dbctl approval surface listening on %s (public_url=%s, surface=approval_only)\n", appAddr, cfg.ApprovalSurface.PublicURL)
+				}
 			}
 			if err := srv.Run(cmd.Context()); err != nil {
 				*exitCode = ic.WriteError(types.ErrCodeInternalError, false, err.Error(), "", nil, nil, types.Meta{})

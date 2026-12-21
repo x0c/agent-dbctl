@@ -30,6 +30,7 @@ import (
 	"github.com/x0c/agent-dbctl/internal/secrets"
 	"github.com/x0c/agent-dbctl/internal/store"
 	"github.com/x0c/agent-dbctl/internal/types"
+	"github.com/x0c/agent-dbctl/internal/webui"
 )
 
 // NewServerService constructs a multi-user enterprise Service configured by ServerConfig.
@@ -172,10 +173,35 @@ func NewServerService(ctx context.Context, paths config.Paths, srvCfg config.Ser
 		svc.broadcast(Event{Type: "approval_created", Data: map[string]string{"approval_id": approvalID}})
 	})
 	lw.SetHeadless(true)
-	lw.SetBaseURL(srvCfg.PublicURL)
+	reviewBaseURL := srvCfg.PublicURL
+	if srvCfg.ApprovalSurface.Enabled() && srvCfg.ApprovalSurface.PreferApprovalURLs {
+		reviewBaseURL = srvCfg.ApprovalSurface.PublicURL
+	}
+	lw.SetBaseURL(reviewBaseURL)
 	svc.localWeb = lw
 	appMgr.RegisterProvider(lw)
 	_ = svc.RegisterWebhookProviderFromEnv()
+	if strings.TrimSpace(srvCfg.Notifications.NtfyURL) != "" {
+		var timeout time.Duration
+		if raw := strings.TrimSpace(srvCfg.Notifications.NtfyTimeout); raw != "" {
+			parsed, parseErr := time.ParseDuration(raw)
+			if parseErr != nil || parsed <= 0 {
+				svc.Shutdown()
+				return nil, fmt.Errorf("invalid notifications.ntfy_timeout %q", raw)
+			}
+			timeout = parsed
+		}
+		ntfyNotifier, nErr := approval.NewNtfyNotifier(approval.NtfyConfig{
+			EndpointURL: srvCfg.Notifications.NtfyURL,
+			BearerToken: srvCfg.Notifications.NtfyToken,
+			Timeout:     timeout,
+		})
+		if nErr != nil {
+			svc.Shutdown()
+			return nil, nErr
+		}
+		appMgr.RegisterNotifier(ntfyNotifier)
+	}
 
 	var issuer string
 	var adminSubjects []string
@@ -244,13 +270,15 @@ func seedBootstrapAdminIfEmpty(ctx context.Context, st *store.Store, cfg config.
 
 // RemoteServer hosts the unified HTTPS-ready Web Console + RPC API for `agent-dbctl serve`.
 type RemoteServer struct {
-	svc        *Service
-	ln         net.Listener
-	httpSrv    *http.Server
-	shutdownCh chan struct{}
+	svc             *Service
+	ln              net.Listener
+	httpSrv         *http.Server
+	approvalLn      net.Listener
+	approvalHTTPSrv *http.Server
+	shutdownCh      chan struct{}
 }
 
-// StartRemoteServer binds the server listener, recovers stale node operations, and starts lease reaping.
+// StartRemoteServer binds the server listener(s), recovers stale node operations, and starts lease reaping.
 func StartRemoteServer(ctx context.Context, paths config.Paths, srvCfg config.ServerConfig, version, commit string) (*RemoteServer, error) {
 	svc, err := NewServerService(ctx, paths, srvCfg, version, commit)
 	if err != nil {
@@ -274,10 +302,29 @@ func StartRemoteServer(ctx context.Context, paths config.Paths, srvCfg config.Se
 		Handler:           NewRemoteServerHandler(svc),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	if srvCfg.ApprovalSurface.Enabled() {
+		appLn, err := net.Listen("tcp", srvCfg.ApprovalSurface.ListenAddr)
+		if err != nil {
+			_ = ln.Close()
+			svc.Shutdown()
+			return nil, fmt.Errorf("listen approval_surface %s: %w", srvCfg.ApprovalSurface.ListenAddr, err)
+		}
+		rs.approvalLn = appLn
+		rs.approvalHTTPSrv = &http.Server{
+			Handler:           NewApprovalOnlyServerHandler(svc),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+	}
 	return rs, nil
 }
 
-func (s *RemoteServer) Addr() string      { return s.ln.Addr().String() }
+func (s *RemoteServer) Addr() string { return s.ln.Addr().String() }
+func (s *RemoteServer) ApprovalAddr() string {
+	if s.approvalLn == nil {
+		return ""
+	}
+	return s.approvalLn.Addr().String()
+}
 func (s *RemoteServer) Service() *Service { return s.svc }
 
 func (s *RemoteServer) Run(ctx context.Context) error {
@@ -297,12 +344,19 @@ func (s *RemoteServer) Run(ctx context.Context) error {
 		}
 	}()
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		if err := s.httpSrv.Serve(s.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
+	if s.approvalHTTPSrv != nil && s.approvalLn != nil {
+		go func() {
+			if err := s.approvalHTTPSrv.Serve(s.approvalLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -323,80 +377,275 @@ func (s *RemoteServer) Run(ctx context.Context) error {
 	if err := s.httpSrv.Shutdown(shutCtx); err != nil {
 		_ = s.httpSrv.Close()
 	}
+	if s.approvalHTTPSrv != nil {
+		if err := s.approvalHTTPSrv.Shutdown(shutCtx); err != nil {
+			_ = s.approvalHTTPSrv.Close()
+		}
+	}
 	s.svc.Shutdown()
 	return runErr
 }
 
-// NewRemoteServerHandler mounts /api/v1/*, /rpc/v1/*, /hooks/v1/*, and the embedded SPA behind ServerSecurityMiddleware.
-func NewRemoteServerHandler(svc *Service) http.Handler {
-	mux := http.NewServeMux()
-	registerWebAPIRoutes(mux, svc)
-	registerServerAuthAndAdminRoutes(mux, svc)
-	registerRPCRoutes(mux, svc, nil)
-	return ServerSecurityMiddleware(svc, mux)
+type serverSurface struct {
+	kind            string // full | approval_only
+	publicURL       string
+	allowedHosts    []string
+	allowLocalLogin bool
 }
 
-func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
-	passwordGuard := newPasswordLoginGuard()
-	mux.HandleFunc("GET /api/v1/auth/config", func(w http.ResponseWriter, r *http.Request) {
-		p, ok := resolveRequestPrincipal(r, svc)
-		info := publicAuthInfo(svc, ok && p.Kind == types.PrincipalHuman)
-		writeJSONResp(w, http.StatusOK, info)
-	})
+func fullSurfaceForConfig(cfg *config.ServerConfig) serverSurface {
+	if cfg == nil {
+		return serverSurface{kind: "full", allowLocalLogin: true}
+	}
+	return serverSurface{
+		kind:            "full",
+		publicURL:       strings.TrimRight(cfg.PublicURL, "/"),
+		allowedHosts:    cfg.EffectiveAllowedHosts(),
+		allowLocalLogin: cfg.Auth.LocalLoginEnabled,
+	}
+}
 
-	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		cfg := svc.ServerConfig()
-		if cfg == nil || !cfg.Auth.LocalLoginEnabled {
-			writeHTTPErr(w, http.StatusForbidden, "local password login is disabled")
-			return
-		}
-		if !passwordGuard.allow(loginPeerIP(r, cfg), time.Now()) {
-			w.Header().Set("Retry-After", "60")
-			writeHTTPErr(w, http.StatusTooManyRequests, "too many sign-in attempts; retry in one minute")
-			return
-		}
-		var body struct {
-			Email    string `json:"email"`
-			Password string `json:"password"`
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
-		if err := decodeJSONBody(r, &body); err != nil {
-			writeHTTPErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if !passwordGuard.tryVerify() {
-			w.Header().Set("Retry-After", "1")
-			writeHTTPErr(w, http.StatusTooManyRequests, "sign-in is busy; try again shortly")
-			return
-		}
-		defer passwordGuard.endVerify()
-		u, err := svc.Store().GetUserByEmail(r.Context(), body.Email)
-		eligible := err == nil && u.Status == "active" && u.PasswordHash != ""
-		hash := dummyLoginPasswordHash
-		if eligible {
-			hash = u.PasswordHash
-		}
-		if !auth.VerifyPassword(hash, body.Password) || !eligible {
-			writeHTTPErr(w, http.StatusUnauthorized, "invalid email or password")
-			return
-		}
-		csrf, err := issueWebSessionCookie(w, r, svc, u)
+func approvalSurfaceForConfig(cfg *config.ServerConfig) serverSurface {
+	if cfg == nil {
+		return serverSurface{kind: "approval_only"}
+	}
+	return serverSurface{
+		kind:            "approval_only",
+		publicURL:       strings.TrimRight(cfg.ApprovalSurface.PublicURL, "/"),
+		allowedHosts:    cfg.ApprovalSurface.EffectiveAllowedHosts(),
+		allowLocalLogin: cfg.ApprovalSurface.AllowLocalLogin && cfg.Auth.LocalLoginEnabled,
+	}
+}
+
+// NewRemoteServerHandler mounts /api/v1/*, /rpc/v1/*, /hooks/v1/*, and the embedded SPA behind ServerSecurityMiddleware.
+func NewRemoteServerHandler(svc *Service) http.Handler {
+	surface := fullSurfaceForConfig(svc.ServerConfig())
+	mux := http.NewServeMux()
+	registerWebAPIRoutes(mux, svc)
+	registerSurfaceAuthRoutes(mux, svc, surface)
+	registerServerAdminRoutes(mux, svc)
+	registerRPCRoutes(mux, svc, nil)
+	return serverSecurityMiddlewareForSurface(svc, surface, mux)
+}
+
+// NewApprovalOnlyServerHandler mounts an isolated surface exposing strictly human approval UI and APIs.
+func NewApprovalOnlyServerHandler(svc *Service) http.Handler {
+	surface := approvalSurfaceForConfig(svc.ServerConfig())
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResp(w, http.StatusOK, map[string]string{"status": "running", "surface": "approval_only"})
+	})
+	registerSurfaceAuthRoutes(mux, svc, surface)
+
+	mux.HandleFunc("GET /api/v1/bootstrap", func(w http.ResponseWriter, r *http.Request) {
+		cat, err := svc.BuildDisplayCatalog(r.Context())
 		if err != nil {
 			writeHTTPErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		_ = svc.Store().RecordAuditEvent(r.Context(), "user:"+u.Email, "auth.login", u.ID, "", map[string]any{"method": "local_password"})
+		sec, err := svc.Store().GetGlobalSecurityConfig(r.Context())
+		if err != nil {
+			writeHTTPErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		p := rbac.PrincipalFromContext(r.Context())
+		pending, _ := svc.Store().ListApprovals(r.Context(), string(types.ApprovalPending), 200)
+		pending = filterApprovalsForPrincipal(r.Context(), svc, p, pending)
+		csrf := ""
+		if c, err := r.Cookie(uiSessionCookieName); err == nil && c != nil && c.Value != "" {
+			csrf = serverCSRFForSession(svc, auth.HashToken(c.Value))
+		}
+		authInfo := publicAuthInfoForSurface(svc, surface, true)
+		minimalCat := types.DisplayCatalog{
+			CatalogVersion:    cat.CatalogVersion,
+			Environments:      cat.Environments,
+			OperationStatuses: cat.OperationStatuses,
+			RiskLevels:        cat.RiskLevels,
+			Engines:           cat.Engines,
+		}
 		writeJSONResp(w, http.StatusOK, map[string]any{
+			"mode":          types.ModeServer,
+			"surface":       "approval_only",
 			"authenticated": true,
-			"ui_csrf_token": csrf,
+			"auth_methods":  authInfo.AuthMethods,
+			"oidc_enabled":  authInfo.OIDCEnabled,
+			"local_enabled": authInfo.LocalEnabled,
+			"identity": map[string]any{
+				"version": svc.Identity().Version,
+				"mode":    types.ModeServer,
+			},
+			"display_catalog": minimalCat,
+			"global_security": map[string]any{
+				"prod_read_only_freeze": sec.ProdReadOnlyFreeze,
+			},
+			"pending_approval_count": len(pending),
+			"ui_csrf_token":          csrf,
+			"current_user": types.AuthBootstrapUser{
+				ID:              p.ID,
+				Email:           p.Email,
+				DisplayName:     p.DisplayName,
+				Roles:           p.Roles,
+				IsPlatformAdmin: false,
+				CanManageUsers:  false,
+				CanEditSecurity: false,
+			},
 		})
 	})
+
+	mux.HandleFunc("GET /api/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Connection", "keep-alive")
+		sub := svc.subscribeSSE(rbac.PrincipalFromContext(r.Context()))
+		defer svc.unsubscribeSSE(sub)
+
+		_, _ = fmt.Fprintf(w, "event: ready\ndata: {}\n\n")
+		flusher.Flush()
+
+		keepAlive := time.NewTicker(20 * time.Second)
+		defer keepAlive.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-svc.Done():
+				return
+			case <-keepAlive.C:
+				_, _ = fmt.Fprintf(w, ": ping\n\n")
+				flusher.Flush()
+			case ev, open := <-sub.ch:
+				if !open {
+					return
+				}
+				if ev.Type != "approval_created" && ev.Type != "approval_resolved" && ev.Type != "operation_updated" {
+					continue
+				}
+				payload, _ := json.Marshal(ev.Data)
+				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, payload)
+				flusher.Flush()
+			}
+		}
+	})
+
+	mux.HandleFunc("GET /api/v1/approvals", func(w http.ResponseWriter, r *http.Request) {
+		status := r.URL.Query().Get("status")
+		items, err := svc.Store().ListApprovals(r.Context(), status, 200)
+		if err != nil {
+			writeHTTPErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		items = filterApprovalsForPrincipal(r.Context(), svc, rbac.PrincipalFromContext(r.Context()), items)
+		writeJSONResp(w, http.StatusOK, map[string]any{"items": items})
+	})
+	mux.HandleFunc("GET /api/v1/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		app, _, err := svc.Store().GetApproval(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		p := rbac.PrincipalFromContext(r.Context())
+		if len(filterApprovalsForPrincipal(r.Context(), svc, p, []types.ApprovalRequest{app})) == 0 {
+			writeHTTPErr(w, http.StatusForbidden, "forbidden: approval is outside your authorized scope")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, app)
+	})
+	mux.HandleFunc("POST /api/v1/approvals/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		handleApprovalDecision(w, r, svc, true)
+	})
+	mux.HandleFunc("POST /api/v1/approvals/{id}/reject", func(w http.ResponseWriter, r *http.Request) {
+		handleApprovalDecision(w, r, svc, false)
+	})
+
+	spaHandler := webui.Handler()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		if !isAllowedApprovalPagePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
+		spaHandler.ServeHTTP(w, r)
+	})
+
+	return serverSecurityMiddlewareForSurface(svc, surface, mux)
+}
+
+func registerSurfaceAuthRoutes(mux *http.ServeMux, svc *Service, surface serverSurface) {
+	passwordGuard := newPasswordLoginGuard()
+	sanitizeTarget := sanitizeReturnTo
+	if surface.kind == "approval_only" {
+		sanitizeTarget = sanitizeApprovalReturnTo
+	}
+
+	mux.HandleFunc("GET /api/v1/auth/config", func(w http.ResponseWriter, r *http.Request) {
+		p, ok := resolveRequestPrincipal(r, svc)
+		info := publicAuthInfoForSurface(svc, surface, ok && p.Kind == types.PrincipalHuman)
+		writeJSONResp(w, http.StatusOK, info)
+	})
+
+	if surface.allowLocalLogin {
+		mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+			cfg := svc.ServerConfig()
+			if cfg == nil || !surface.allowLocalLogin {
+				writeHTTPErr(w, http.StatusForbidden, "local password login is disabled")
+				return
+			}
+			if !passwordGuard.allow(loginPeerIP(r, cfg), time.Now()) {
+				w.Header().Set("Retry-After", "60")
+				writeHTTPErr(w, http.StatusTooManyRequests, "too many sign-in attempts; retry in one minute")
+				return
+			}
+			var body struct {
+				Email    string `json:"email"`
+				Password string `json:"password"`
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+			if err := decodeJSONBody(r, &body); err != nil {
+				writeHTTPErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if !passwordGuard.tryVerify() {
+				w.Header().Set("Retry-After", "1")
+				writeHTTPErr(w, http.StatusTooManyRequests, "sign-in is busy; try again shortly")
+				return
+			}
+			defer passwordGuard.endVerify()
+			u, err := svc.Store().GetUserByEmail(r.Context(), body.Email)
+			eligible := err == nil && u.Status == "active" && u.PasswordHash != ""
+			hash := dummyLoginPasswordHash
+			if eligible {
+				hash = u.PasswordHash
+			}
+			if !auth.VerifyPassword(hash, body.Password) || !eligible {
+				writeHTTPErr(w, http.StatusUnauthorized, "invalid email or password")
+				return
+			}
+			csrf, err := issueWebSessionCookieForSurface(w, r, svc, surface.publicURL, u)
+			if err != nil {
+				writeHTTPErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			_ = svc.Store().RecordAuditEvent(r.Context(), "user:"+u.Email, "auth.login", u.ID, "", map[string]any{"method": "local_password", "surface": surface.kind})
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"authenticated": true,
+				"ui_csrf_token": csrf,
+			})
+		})
+	}
 
 	mux.HandleFunc("POST /api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
 		if cookie, err := r.Cookie(uiSessionCookieName); err == nil && cookie != nil && cookie.Value != "" {
 			_ = svc.Store().DeleteWebSession(r.Context(), auth.HashToken(cookie.Value))
 		}
-		clearWebSessionCookie(w, svc)
+		clearWebSessionCookieForSurface(w, surface.publicURL)
 		writeJSONResp(w, http.StatusOK, map[string]bool{"logged_out": true})
 	})
 
@@ -405,7 +654,7 @@ func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
 			writeHTTPErr(w, http.StatusNotFound, "OIDC is not enabled")
 			return
 		}
-		returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
+		returnTo := sanitizeTarget(r.URL.Query().Get("return_to"))
 		stateRaw, err := auth.RandomHex(24)
 		if err != nil {
 			writeHTTPErr(w, http.StatusInternalServerError, err.Error())
@@ -416,7 +665,7 @@ func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
 			writeHTTPErr(w, http.StatusInternalServerError, "could not start sign-in")
 			return
 		}
-		browserKey := readOIDCBrowserKey(r, svc.ServerConfig())
+		browserKey := readOIDCBrowserKeyForURL(r, surface.publicURL)
 		if browserKey == "" {
 			browserKey, err = auth.RandomHex(32)
 			if err != nil {
@@ -440,13 +689,13 @@ func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
 			writeHTTPErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		redirectURI := strings.TrimRight(svc.ServerConfig().PublicURL, "/") + "/api/v1/auth/oidc/callback"
+		redirectURI := strings.TrimRight(surface.publicURL, "/") + "/api/v1/auth/oidc/callback"
 		authURL, err := svc.oidcClient.AuthCodeURL(r.Context(), redirectURI, stateRaw, nonce, challenge)
 		if err != nil {
 			writeHTTPErr(w, http.StatusBadGateway, "oidc discovery failed: "+err.Error())
 			return
 		}
-		setOIDCBrowserKey(w, svc.ServerConfig(), browserKey)
+		setOIDCBrowserKeyForURL(w, surface.publicURL, browserKey)
 		http.Redirect(w, r, authURL, http.StatusFound)
 	})
 
@@ -457,7 +706,7 @@ func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
 		}
 		q := r.URL.Query()
 		stateRaw, code, oidcErr := q.Get("state"), q.Get("code"), q.Get("error")
-		browserKey := readOIDCBrowserKey(r, svc.ServerConfig())
+		browserKey := readOIDCBrowserKeyForURL(r, surface.publicURL)
 		if browserKey == "" || !isHexToken(stateRaw, 24) || (code == "" && oidcErr == "") {
 			writeHTTPErr(w, http.StatusForbidden, "invalid or expired OIDC sign-in; start sign-in again")
 			return
@@ -472,10 +721,10 @@ func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
 			return
 		}
 		if oidcErr != "" {
-			http.Redirect(w, r, appendQueryParam(sanitizeReturnTo(st.ReturnTo), "error", "Sign-in was not completed."), http.StatusFound)
+			http.Redirect(w, r, appendQueryParam(sanitizeTarget(st.ReturnTo), "error", "Sign-in was not completed."), http.StatusFound)
 			return
 		}
-		redirectURI := strings.TrimRight(svc.ServerConfig().PublicURL, "/") + "/api/v1/auth/oidc/callback"
+		redirectURI := strings.TrimRight(surface.publicURL, "/") + "/api/v1/auth/oidc/callback"
 		tokResp, err := svc.oidcClient.ExchangeCode(r.Context(), code, redirectURI, st.PKCEVerifier)
 		if err != nil || tokResp.Error != "" {
 			writeHTTPErr(w, http.StatusBadGateway, "OIDC token exchange failed")
@@ -487,12 +736,15 @@ func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
 			return
 		}
 		_ = claims
-		if _, err := issueWebSessionCookie(w, r, svc, u); err != nil {
+		if _, err := issueWebSessionCookieForSurface(w, r, svc, surface.publicURL, u); err != nil {
 			writeHTTPErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		http.Redirect(w, r, sanitizeReturnTo(st.ReturnTo), http.StatusFound)
+		http.Redirect(w, r, sanitizeTarget(st.ReturnTo), http.StatusFound)
 	})
+}
+
+func registerServerAdminRoutes(mux *http.ServeMux, svc *Service) {
 
 	// CLI Device Flow info + server-mediated browser confirmation endpoints
 	mux.HandleFunc("GET /rpc/v1/auth/oidc", func(w http.ResponseWriter, r *http.Request) {
@@ -975,10 +1227,15 @@ func registerServerAuthAndAdminRoutes(mux *http.ServeMux, svc *Service) {
 }
 
 func publicAuthInfo(svc *Service, authenticated bool) types.PublicAuthInfo {
+	return publicAuthInfoForSurface(svc, fullSurfaceForConfig(svc.ServerConfig()), authenticated)
+}
+
+func publicAuthInfoForSurface(svc *Service, surface serverSurface, authenticated bool) types.PublicAuthInfo {
 	cfg := svc.ServerConfig()
 	if cfg == nil {
 		return types.PublicAuthInfo{
 			Mode:          types.ModeLocal,
+			Surface:       surface.kind,
 			Authenticated: true,
 			Version:       svc.Identity().Version,
 		}
@@ -987,15 +1244,16 @@ func publicAuthInfo(svc *Service, authenticated bool) types.PublicAuthInfo {
 	if cfg.Auth.OIDC.Enabled {
 		methods = append(methods, "oidc")
 	}
-	if cfg.Auth.LocalLoginEnabled {
+	if surface.allowLocalLogin {
 		methods = append(methods, "local_password")
 	}
 	return types.PublicAuthInfo{
 		Mode:          types.ModeServer,
+		Surface:       surface.kind,
 		Authenticated: authenticated,
 		AuthMethods:   methods,
 		OIDCEnabled:   cfg.Auth.OIDC.Enabled,
-		LocalEnabled:  cfg.Auth.LocalLoginEnabled,
+		LocalEnabled:  surface.allowLocalLogin,
 		Version:       svc.Identity().Version,
 	}
 }
@@ -1011,6 +1269,14 @@ func serverCSRFForSession(svc *Service, sessIDHash string) string {
 }
 
 func issueWebSessionCookie(w http.ResponseWriter, r *http.Request, svc *Service, u types.User) (string, error) {
+	pubURL := ""
+	if cfg := svc.ServerConfig(); cfg != nil {
+		pubURL = cfg.PublicURL
+	}
+	return issueWebSessionCookieForSurface(w, r, svc, pubURL, u)
+}
+
+func issueWebSessionCookieForSurface(w http.ResponseWriter, r *http.Request, svc *Service, publicURL string, u types.User) (string, error) {
 	sessTok, err := auth.RandomHex(32)
 	if err != nil {
 		return "", err
@@ -1030,33 +1296,25 @@ func issueWebSessionCookie(w http.ResponseWriter, r *http.Request, svc *Service,
 	}); err != nil {
 		return "", err
 	}
-	isHTTPS := false
-	if cfg := svc.ServerConfig(); cfg != nil && strings.HasPrefix(strings.ToLower(cfg.PublicURL), "https://") {
-		isHTTPS = true
-	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     uiSessionCookieName,
 		Value:    sessTok,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isHTTPS,
+		Secure:   urlUsesHTTPS(publicURL),
 		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().UTC().Add(ttl),
 	})
 	return csrfTok, nil
 }
 
-func clearWebSessionCookie(w http.ResponseWriter, svc *Service) {
-	isHTTPS := false
-	if cfg := svc.ServerConfig(); cfg != nil && strings.HasPrefix(strings.ToLower(cfg.PublicURL), "https://") {
-		isHTTPS = true
-	}
+func clearWebSessionCookieForSurface(w http.ResponseWriter, publicURL string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     uiSessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isHTTPS,
+		Secure:   urlUsesHTTPS(publicURL),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -1136,6 +1394,40 @@ func sanitizeReturnTo(raw string) string {
 	return trimmed
 }
 
+func sanitizeApprovalReturnTo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/\\") {
+		return "/"
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return "/"
+	}
+	if u.Path == "/" || u.Path == "/approvals" || isSingleApprovalPath(u.Path) {
+		return u.Path
+	}
+	return "/"
+}
+
+func isSingleApprovalPath(p string) bool {
+	if !strings.HasPrefix(p, "/approvals/") {
+		return false
+	}
+	rest := strings.TrimPrefix(p, "/approvals/")
+	return rest != "" && !strings.Contains(rest, "/") && rest != "." && rest != ".."
+}
+
+func isAllowedApprovalPagePath(p string) bool {
+	switch p {
+	case "/", "/approvals", "/favicon.ico", "/favicon.svg", "/favicon.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png":
+		return true
+	}
+	if strings.HasPrefix(p, "/assets/") && !strings.Contains(p, "..") {
+		return true
+	}
+	return isSingleApprovalPath(p)
+}
+
 func appendQueryParam(rawPath, key, val string) string {
 	u, err := url.Parse(rawPath)
 	if err != nil {
@@ -1157,25 +1449,29 @@ func extractBearerToken(r *http.Request) string {
 
 // ServerSecurityMiddleware enforces Host allowlists, AuthN (Bearer token or DB Web session), and CSRF for server mode.
 func ServerSecurityMiddleware(svc *Service, next http.Handler) http.Handler {
+	return serverSecurityMiddlewareForSurface(svc, fullSurfaceForConfig(svc.ServerConfig()), next)
+}
+
+func serverSecurityMiddlewareForSurface(svc *Service, surface serverSurface, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := svc.ServerConfig()
-		setServerSecurityHeaders(w.Header(), r.URL.Path, cfg)
+		setServerSecurityHeadersForURL(w.Header(), r.URL.Path, surface.publicURL)
 		effectiveHost := effectiveRequestHost(r, cfg)
-		if !isAllowedServerHost(effectiveHost, cfg) {
+		if !isAllowedHostList(effectiveHost, surface.allowedHosts, cfg == nil) {
 			writeHTTPErr(w, http.StatusForbidden, "host not in server allowed_hosts")
 			return
 		}
 
 		path := r.URL.Path
-		if path == "/healthz" || strings.HasPrefix(path, "/hooks/v1/") {
+		if path == "/healthz" || (surface.kind == "full" && strings.HasPrefix(path, "/hooks/v1/")) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		if path == "/api/v1/auth/config" || path == "/api/v1/auth/login" || path == "/api/v1/auth/logout" ||
 			path == "/api/v1/auth/oidc/login" || path == "/api/v1/auth/oidc/callback" ||
-			path == "/rpc/v1/auth/oidc" || path == "/rpc/v1/auth/device/start" || path == "/rpc/v1/auth/device/poll" {
+			(surface.kind == "full" && (path == "/rpc/v1/auth/oidc" || path == "/rpc/v1/auth/device/start" || path == "/rpc/v1/auth/device/poll")) {
 			if path == "/api/v1/auth/login" || path == "/api/v1/auth/logout" {
-				if !isSameOriginServerRequest(r, cfg) {
+				if !isSameOriginForPublicURL(r, surface.publicURL) {
 					writeHTTPErr(w, http.StatusForbidden, "cross-origin auth mutation blocked")
 					return
 				}
@@ -1184,7 +1480,7 @@ func ServerSecurityMiddleware(svc *Service, next http.Handler) http.Handler {
 			return
 		}
 
-		if strings.HasPrefix(path, "/rpc/v1/") {
+		if surface.kind == "full" && strings.HasPrefix(path, "/rpc/v1/") {
 			p, ok := resolveBearerPrincipal(r, svc)
 			if !ok {
 				writeJSONResp(w, http.StatusUnauthorized, LookupError{
@@ -1203,7 +1499,7 @@ func ServerSecurityMiddleware(svc *Service, next http.Handler) http.Handler {
 				if !ok {
 					writeJSONResp(w, http.StatusUnauthorized, map[string]any{
 						"error":     "authentication required",
-						"auth_info": publicAuthInfo(svc, false),
+						"auth_info": publicAuthInfoForSurface(svc, surface, false),
 					})
 					return
 				}
@@ -1215,7 +1511,7 @@ func ServerSecurityMiddleware(svc *Service, next http.Handler) http.Handler {
 				return
 			}
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-				if !isSameOriginServerRequest(r, cfg) {
+				if !isSameOriginForPublicURL(r, surface.publicURL) {
 					writeHTTPErr(w, http.StatusForbidden, "cross-origin mutation blocked")
 					return
 				}
@@ -1376,6 +1672,13 @@ func isAllowedServerHost(host string, cfg *config.ServerConfig) bool {
 	if cfg == nil {
 		return isLoopbackHostHeader(host)
 	}
+	return isAllowedHostList(host, cfg.EffectiveAllowedHosts(), false)
+}
+
+func isAllowedHostList(host string, allowedHosts []string, allowLoopbackFallback bool) bool {
+	if allowLoopbackFallback {
+		return isLoopbackHostHeader(host)
+	}
 	trimmed := strings.ToLower(strings.TrimSpace(host))
 	if trimmed == "" {
 		return false
@@ -1384,7 +1687,7 @@ func isAllowedServerHost(host string, cfg *config.ServerConfig) bool {
 	if h, _, err := net.SplitHostPort(trimmed); err == nil {
 		bareHost = h
 	}
-	for _, allowed := range cfg.EffectiveAllowedHosts() {
+	for _, allowed := range allowedHosts {
 		if trimmed == allowed || bareHost == allowed {
 			return true
 		}
@@ -1396,7 +1699,14 @@ func isSameOriginServerRequest(r *http.Request, cfg *config.ServerConfig) bool {
 	if cfg == nil {
 		return isSameOriginRequest(r)
 	}
-	pubURL, err := url.Parse(cfg.PublicURL)
+	return isSameOriginForPublicURL(r, cfg.PublicURL)
+}
+
+func isSameOriginForPublicURL(r *http.Request, publicURL string) bool {
+	if strings.TrimSpace(publicURL) == "" {
+		return isSameOriginRequest(r)
+	}
+	pubURL, err := url.Parse(publicURL)
 	if err != nil || pubURL.Host == "" {
 		return isSameOriginRequest(r)
 	}

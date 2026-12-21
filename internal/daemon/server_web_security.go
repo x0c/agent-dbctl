@@ -23,15 +23,26 @@ const (
 	dummyLoginPasswordHash = "$argon2id$v=19$m=65536,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 )
 
-func serverUsesHTTPS(cfg *config.ServerConfig) bool {
-	return cfg != nil && strings.HasPrefix(cfg.PublicURL, "https://")
+func urlUsesHTTPS(publicURL string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(publicURL)), "https://")
 }
 
-func oidcBrowserCookieName(cfg *config.ServerConfig) string {
-	if serverUsesHTTPS(cfg) {
+func serverUsesHTTPS(cfg *config.ServerConfig) bool {
+	return cfg != nil && urlUsesHTTPS(cfg.PublicURL)
+}
+
+func oidcBrowserCookieNameForURL(publicURL string) string {
+	if urlUsesHTTPS(publicURL) {
 		return "__Host-agent_dbctl_oidc"
 	}
 	return "agent_dbctl_oidc"
+}
+
+func oidcBrowserCookieName(cfg *config.ServerConfig) string {
+	if cfg == nil {
+		return "agent_dbctl_oidc"
+	}
+	return oidcBrowserCookieNameForURL(cfg.PublicURL)
 }
 
 func isHexToken(raw string, bytes int) bool {
@@ -42,41 +53,65 @@ func isHexToken(raw string, bytes int) bool {
 	return err == nil
 }
 
-func readOIDCBrowserKey(r *http.Request, cfg *config.ServerConfig) string {
-	c, err := r.Cookie(oidcBrowserCookieName(cfg))
+func readOIDCBrowserKeyForURL(r *http.Request, publicURL string) string {
+	c, err := r.Cookie(oidcBrowserCookieNameForURL(publicURL))
 	if err != nil || !isHexToken(c.Value, 32) {
 		return ""
 	}
 	return c.Value
 }
 
-func setOIDCBrowserKey(w http.ResponseWriter, cfg *config.ServerConfig, key string) {
+func setOIDCBrowserKeyForURL(w http.ResponseWriter, publicURL string, key string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     oidcBrowserCookieName(cfg),
+		Name:     oidcBrowserCookieNameForURL(publicURL),
 		Value:    key,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   serverUsesHTTPS(cfg),
+		Secure:   urlUsesHTTPS(publicURL),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(oidcBrowserTTL.Seconds()),
 	})
+}
+
+func readOIDCBrowserKey(r *http.Request, cfg *config.ServerConfig) string {
+	var pub string
+	if cfg != nil {
+		pub = cfg.PublicURL
+	}
+	return readOIDCBrowserKeyForURL(r, pub)
+}
+
+func setOIDCBrowserKey(w http.ResponseWriter, cfg *config.ServerConfig, key string) {
+	var pub string
+	if cfg != nil {
+		pub = cfg.PublicURL
+	}
+	setOIDCBrowserKeyForURL(w, pub, key)
 }
 
 func oidcBrowserStateHash(state, browserKey string) string {
 	return auth.HashToken("oidc-browser-state:" + state + ":" + browserKey)
 }
 
-func setServerSecurityHeaders(h http.Header, path string, cfg *config.ServerConfig) {
+func setServerSecurityHeadersForURL(h http.Header, path string, publicURL string) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "same-origin")
 	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-	if serverUsesHTTPS(cfg) {
+	if urlUsesHTTPS(publicURL) {
 		h.Set("Strict-Transport-Security", "max-age=31536000")
 	}
 	if strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/rpc/") || strings.HasPrefix(path, "/hooks/") {
 		h.Set("Cache-Control", "no-store")
 	}
+}
+
+func setServerSecurityHeaders(h http.Header, path string, cfg *config.ServerConfig) {
+	var pub string
+	if cfg != nil {
+		pub = cfg.PublicURL
+	}
+	setServerSecurityHeadersForURL(h, path, pub)
 }
 
 // loginPeerIP accepts forwarded addresses only over a configured trusted proxy chain.

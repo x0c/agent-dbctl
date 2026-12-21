@@ -60,3 +60,19 @@ auth:
       - openid
       - profile
       - email
+
+# Optional isolated listener serving strictly human approval UI and APIs
+# (no catalog/policy/audit/RPC/webhook admin endpoints).
+# approval_surface:
+#   listen_addr: 0.0.0.0:8081
+#   public_url: https://approve.example.com
+#   allowed_hosts:
+#     - approve.example.com
+#   allow_local_login: false
+#   prefer_approval_urls: true
+
+# Optional out-of-band push notifications in ntfy-compatible JSON format.
+# notifications:
+#   ntfy_url: https://ntfy.example.com/db-approvals
+#   ntfy_token_env: AGENT_DBCTL_NTFY_TOKEN
+#   ntfy_timeout: 5s

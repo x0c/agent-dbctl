@@ -63,6 +63,7 @@ export interface BootstrapUser {
 
 export interface PublicAuthInfo {
   mode: 'local' | 'server'
+  surface?: 'full' | 'approval_only'
   authenticated: boolean
   auth_methods?: string[]
   oidc_enabled?: boolean
@@ -104,6 +105,7 @@ export interface APITokenCreateResponse {
 
 export interface BootstrapPayload {
   mode?: 'local' | 'server'
+  surface?: 'full' | 'approval_only'
   authenticated?: boolean
   auth_methods?: string[]
   oidc_enabled?: boolean

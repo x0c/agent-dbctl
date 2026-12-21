@@ -124,6 +124,7 @@ type AuthBootstrapUser struct {
 // PublicAuthInfo is exposed prior to login in server mode without leaking catalog/config state.
 type PublicAuthInfo struct {
 	Mode          ServerMode `json:"mode"`
+	Surface       string     `json:"surface,omitempty"`
 	Authenticated bool       `json:"authenticated"`
 	AuthMethods   []string   `json:"auth_methods"`
 	OIDCEnabled   bool       `json:"oidc_enabled"`

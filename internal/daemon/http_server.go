@@ -68,6 +68,7 @@ func registerWebAPIRoutes(mux *http.ServeMux, svc *Service) {
 			authInfo := publicAuthInfo(svc, true)
 			writeJSONResp(w, http.StatusOK, map[string]any{
 				"mode":                   types.ModeServer,
+				"surface":                "full",
 				"authenticated":          true,
 				"auth_methods":           authInfo.AuthMethods,
 				"oidc_enabled":           authInfo.OIDCEnabled,

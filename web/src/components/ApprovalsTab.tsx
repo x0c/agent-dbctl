@@ -18,6 +18,7 @@ export function ApprovalsTab({
   deepLinkToken,
   onToggleFreeze,
   onCountChange,
+  canToggleFreeze = true,
 }: {
   catalog: DisplayCatalog
   globalSecurity: GlobalSecurityConfig | null
@@ -25,6 +26,7 @@ export function ApprovalsTab({
   deepLinkToken: string | null
   onToggleFreeze: (next: boolean) => Promise<void>
   onCountChange: (pendingCount: number) => void
+  canToggleFreeze?: boolean
 }) {
   const { t } = useI18n()
   const [items, setItems] = useState<ApprovalRecord[]>([])
@@ -186,9 +188,11 @@ export function ApprovalsTab({
         <Notice tone="warning">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>{t('approvals.freezeBanner')}</span>
-            <Button size="sm" variant="outline" onClick={() => void onToggleFreeze(false)}>
-              {t('approvals.disableFreeze')}
-            </Button>
+            {canToggleFreeze && (
+              <Button size="sm" variant="outline" onClick={() => void onToggleFreeze(false)}>
+                {t('approvals.disableFreeze')}
+              </Button>
+            )}
           </div>
         </Notice>
       )}

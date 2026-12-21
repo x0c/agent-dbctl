@@ -17,6 +17,8 @@ export function FocusedApprovalView({
   globalSecurity,
   onToggleFreeze,
   onOpenConsole,
+  canToggleFreeze = true,
+  approvalOnly = false,
 }: {
   approvalId: string
   approvalToken: string | null
@@ -24,6 +26,8 @@ export function FocusedApprovalView({
   globalSecurity: GlobalSecurityConfig | null
   onToggleFreeze: (next: boolean) => Promise<void>
   onOpenConsole: () => void
+  canToggleFreeze?: boolean
+  approvalOnly?: boolean
 }) {
   const { locale, setLocale, t } = useI18n()
   const [approval, setApproval] = useState<ApprovalRecord | null>(null)
@@ -114,7 +118,7 @@ export function FocusedApprovalView({
               </Button>
             )}
             <Button type="button" size="sm" variant="outline" onClick={onOpenConsole}>
-              {t('device.backToConsole')}
+              {approvalOnly ? t('approvals.focused.backToQueue') : t('device.backToConsole')}
             </Button>
           </div>
         </Panel>
@@ -129,9 +133,11 @@ export function FocusedApprovalView({
           <Notice tone="warning">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span>{t('approvals.freezeBanner')}</span>
-              <Button size="sm" variant="outline" onClick={() => void onToggleFreeze(false)}>
-                {t('approvals.disableFreeze')}
-              </Button>
+              {canToggleFreeze && (
+                <Button size="sm" variant="outline" onClick={() => void onToggleFreeze(false)}>
+                  {t('approvals.disableFreeze')}
+                </Button>
+              )}
             </div>
           </Notice>
         </div>
@@ -161,14 +167,14 @@ export function FocusedApprovalView({
               className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-1 text-xs text-muted-foreground/75 transition-colors hover:bg-muted/60 hover:text-foreground"
               onClick={onOpenConsole}
             >
-              <span>{t('approvals.focused.openConsole')}</span>
+              <span>{approvalOnly ? t('approvals.focused.backToQueue') : t('approvals.focused.openConsole')}</span>
               <ArrowUpRight className="size-3" />
             </button>
           </div>
         }
         footerExtra={
           <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={onOpenConsole}>
-            {t('device.backToConsole')}
+            {approvalOnly ? t('approvals.focused.backToQueue') : t('device.backToConsole')}
           </Button>
         }
       />

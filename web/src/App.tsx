@@ -267,7 +267,10 @@ export function App() {
     )
   }
 
-  if (deviceViewOpen) {
+  const isApprovalOnly =
+    bootstrap?.surface === 'approval_only' || authInfo?.surface === 'approval_only'
+
+  if (deviceViewOpen && !isApprovalOnly) {
     return (
       <>
         <Suspense fallback={null}>
@@ -286,7 +289,7 @@ export function App() {
   }
 
   const handleToggleFreeze = async (next: boolean) => {
-    if (!bootstrap?.global_security) return
+    if (!bootstrap?.global_security || isApprovalOnly) return
     try {
       const updated = await api.saveGlobalSecurity({
         ...bootstrap.global_security,
@@ -307,6 +310,8 @@ export function App() {
           approvalToken={initialLink.approvalToken}
           catalog={catalog}
           globalSecurity={bootstrap?.global_security ?? null}
+          canToggleFreeze={!isApprovalOnly}
+          approvalOnly={isApprovalOnly}
           onToggleFreeze={handleToggleFreeze}
           onOpenConsole={() => {
             window.history.replaceState({}, '', '/')
@@ -320,6 +325,104 @@ export function App() {
   }
 
   const isServerMode = bootstrap?.mode === 'server'
+  const renderUserMenu = () =>
+    isServerMode && bootstrap?.current_user ? (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            aria-label={bootstrap.current_user.email || bootstrap.current_user.display_name}
+            className="ml-1 cursor-pointer rounded-full transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+          >
+            <UserAvatar
+              name={bootstrap.current_user.display_name}
+              email={bootstrap.current_user.email}
+              size="sm"
+            />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-60">
+          <DropdownMenuLabel className="flex items-center gap-3 py-2">
+            <UserAvatar
+              name={bootstrap.current_user.display_name}
+              email={bootstrap.current_user.email}
+            />
+            <div className="min-w-0">
+              <div className="truncate text-sm font-medium">
+                {bootstrap.current_user.display_name || bootstrap.current_user.email}
+              </div>
+              {bootstrap.current_user.display_name && bootstrap.current_user.email && (
+                <div className="truncate text-xs font-normal text-muted-foreground">
+                  {bootstrap.current_user.email}
+                </div>
+              )}
+            </div>
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => setLocale(locale === 'zh' ? 'en' : 'zh')}>
+            <Languages className="size-4" />
+            <span>{locale === 'zh' ? 'English' : '中文'}</span>
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => void handleLogout()}>
+            <LogOut className="size-4" />
+            <span>{t('nav.signOut')}</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    ) : (
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+        title={t('common.langToggleTitle')}
+        aria-label={t('common.langToggleTitle')}
+        onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
+      >
+        <Languages className="size-4" />
+      </Button>
+    )
+
+  if (isApprovalOnly) {
+    return (
+      <div className="min-h-svh bg-background text-foreground">
+        <AppTopbar product="agent-dbctl" onBrandClick={() => setFocusedApprovalId(null)}>
+          <div className="flex items-center gap-2">{renderUserMenu()}</div>
+        </AppTopbar>
+        <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
+          {!bootstrap ? (
+            bootstrapError ? (
+              <Panel className="max-w-lg space-y-3 p-5">
+                <Notice tone="error">{bootstrapError}</Notice>
+                <Button type="button" size="sm" onClick={() => { setBootstrapError(null); void refreshBootstrap() }}>
+                  {t('common.retry')}
+                </Button>
+              </Panel>
+            ) : (
+              <div className="space-y-3" aria-busy="true">
+                <div className="h-7 w-44 rounded-md bg-muted/60" />
+                <div className="h-28 rounded-xl border border-border/60 bg-card/50" />
+              </div>
+            )
+          ) : (
+            <Suspense fallback={null}>
+              <ApprovalsTab
+                catalog={catalog}
+                globalSecurity={bootstrap.global_security ?? null}
+                deepLinkId={initialLink.approvalId}
+                deepLinkToken={initialLink.approvalToken}
+                canToggleFreeze={false}
+                onToggleFreeze={handleToggleFreeze}
+                onCountChange={setPendingCount}
+              />
+            </Suspense>
+          )}
+        </main>
+        <Toaster />
+      </div>
+    )
+  }
   const navItems: Array<AdminNavItem & { id: Tab }> = [
     {
       id: 'approvals',
@@ -396,63 +499,7 @@ export function App() {
               ⌘K
             </kbd>
           </Button>
-          {isServerMode && bootstrap?.current_user ? (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={bootstrap.current_user.email || bootstrap.current_user.display_name}
-                  className="ml-1 cursor-pointer rounded-full transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
-                >
-                  <UserAvatar
-                    name={bootstrap.current_user.display_name}
-                    email={bootstrap.current_user.email}
-                    size="sm"
-                  />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-60">
-                <DropdownMenuLabel className="flex items-center gap-3 py-2">
-                  <UserAvatar
-                    name={bootstrap.current_user.display_name}
-                    email={bootstrap.current_user.email}
-                  />
-                  <div className="min-w-0">
-                    <div className="truncate text-sm font-medium">
-                      {bootstrap.current_user.display_name || bootstrap.current_user.email}
-                    </div>
-                    {bootstrap.current_user.display_name && bootstrap.current_user.email && (
-                      <div className="truncate text-xs font-normal text-muted-foreground">
-                        {bootstrap.current_user.email}
-                      </div>
-                    )}
-                  </div>
-                </DropdownMenuLabel>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => setLocale(locale === 'zh' ? 'en' : 'zh')}>
-                  <Languages className="size-4" />
-                  <span>{locale === 'zh' ? 'English' : '中文'}</span>
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={() => void handleLogout()}>
-                  <LogOut className="size-4" />
-                  <span>{t('nav.signOut')}</span>
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ) : (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
-              title={t('common.langToggleTitle')}
-              aria-label={t('common.langToggleTitle')}
-              onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
-            >
-              <Languages className="size-4" />
-            </Button>
-          )}
+          {renderUserMenu()}
         </div>
       </AppTopbar>
 

@@ -55,6 +55,7 @@ type waitEntry struct {
 type Manager struct {
 	store     *store.Store
 	providers map[string]Provider
+	notifiers []Notifier
 
 	mu       sync.Mutex
 	waiters  map[string]*waitEntry
@@ -79,6 +80,16 @@ func (m *Manager) RegisterProvider(p Provider) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.providers[p.Name()] = p
+}
+
+// RegisterNotifier registers an out-of-band fan-out notifier (non-blocking, best-effort).
+func (m *Manager) RegisterNotifier(n Notifier) {
+	if n == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.notifiers = append(m.notifiers, n)
 }
 
 // ProviderNames returns registered provider names.
@@ -174,6 +185,27 @@ func (m *Manager) Submit(ctx context.Context, providerName string, op types.Oper
 		app.ExternalTicketID = subRes.ExternalTicketID
 		app.ExternalTicketURL = subRes.ExternalTicketURL
 		_ = m.store.UpdateApprovalTicket(ctx, app.ID, subRes.ExternalTicketID, SanitizeTicketURL(subRes.ExternalTicketURL))
+	}
+
+	m.mu.Lock()
+	notifiers := append([]Notifier(nil), m.notifiers...)
+	m.mu.Unlock()
+	if len(notifiers) > 0 {
+		notifyReq := SubmissionRequest{
+			ApprovalID:   app.ID,
+			Operation:    op,
+			Target:       detail,
+			ExpiresAtUTC: app.ExpiresAtUTC,
+		}
+		reviewURL := SanitizeTicketURL(subResURL(subRes))
+		for _, notifier := range notifiers {
+			go func(n Notifier) {
+				defer func() { _ = recover() }()
+				nCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = n.NotifyRequested(nCtx, notifyReq, reviewURL)
+			}(notifier)
+		}
 	}
 
 	entry := &waitEntry{
