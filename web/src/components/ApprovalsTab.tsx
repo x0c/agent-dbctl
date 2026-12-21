@@ -209,8 +209,8 @@ export function ApprovalsTab({
         <div
           className={
             showQueueRail
-              ? 'grid gap-4 lg:grid-cols-[248px_minmax(0,1fr)] lg:items-start'
-              : 'block'
+              ? 'grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[248px_minmax(0,1fr)] lg:items-start'
+              : 'min-w-0'
           }
         >
           {showQueueRail && (
