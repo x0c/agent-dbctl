@@ -12,6 +12,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 License"></a>
 </p>
 
+<!-- no-claude-badge:start -->
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/Anthropic_Claude-Prohibited-dc2626.svg" alt="Anthropic Claude: Prohibited" /></a>
+</p>
+<!-- no-claude-badge:end -->
+
 > **100% Local Execution · Zero Telemetry · Zero JVM · Keychain-Backed Credentials · Hash-Chained Audit**
 
 <p align="center">
