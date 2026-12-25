@@ -44,6 +44,7 @@ type DBAddRequest struct {
 	Alias                 string               `json:"alias,omitempty"`
 	System                string               `json:"system,omitempty"`
 	SystemName            string               `json:"system_name,omitempty"`
+	LinkedSystemIDs       []string             `json:"linked_system_ids,omitempty"`
 	WorkspaceCWD          string               `json:"workspace_cwd,omitempty"`
 	WorkspacePaths        []string             `json:"workspace_paths,omitempty"`
 	WorkspaceGitRemotes   []string             `json:"workspace_git_remotes,omitempty"`
@@ -69,6 +70,34 @@ type DBAddRequest struct {
 	Description           string               `json:"description,omitempty"`
 	DryRun                bool                 `json:"dry_run,omitempty"`
 	Test                  bool                 `json:"test,omitempty"`
+}
+
+// DBUpdateRequest updates an existing database target and its linked connection/credential fields cohesively.
+type DBUpdateRequest struct {
+	Ref              string               `json:"ref,omitempty"`
+	Alias            string               `json:"alias"`
+	Description      string               `json:"description"`
+	Status           types.TargetStatus   `json:"status,omitempty"`
+	System           string               `json:"system,omitempty"`
+	SystemName       string               `json:"system_name,omitempty"`
+	LinkedSystemIDs  []string             `json:"linked_system_ids"`
+	Env              string               `json:"env,omitempty"`
+	Database         string               `json:"database"`
+	InstanceID       string               `json:"instance_id,omitempty"`
+	Engine           string               `json:"engine,omitempty"`
+	Host             string               `json:"host,omitempty"`
+	Port             int                  `json:"port,omitempty"`
+	Network          string               `json:"network"`
+	TLSMode          string               `json:"tls_mode,omitempty"`
+	ConnectionEdited bool                 `json:"connection_edited,omitempty"`
+	CredentialMode   string               `json:"credential_mode,omitempty"` // "inline" | "existing"
+	User             string               `json:"user,omitempty"`
+	AccessLevel      types.AccessLevel    `json:"access_level,omitempty"`
+	SecretValue      string               `json:"secret_value,omitempty"`
+	SecretProvided   bool                 `json:"secret_provided,omitempty"`
+	ROCred           string               `json:"ro_cred"`
+	RWCred           string               `json:"rw_cred"`
+	Test             bool                 `json:"test,omitempty"`
 }
 
 // DBAddResponse summarizes the created/updated/reused catalog entities for `db add`.

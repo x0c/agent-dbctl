@@ -388,6 +388,19 @@ func registerWebAPIRoutes(mux *http.ServeMux, svc *Service) {
 		svc.InvalidateCatalogPools("target", res.Item.ID)
 		writeJSONResp(w, http.StatusOK, res.Item)
 	})
+	mux.HandleFunc("PUT /api/v1/targets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var req DBUpdateRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeHTTPErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := svc.AdminUpdateDatabase(r.Context(), svc.effectiveActor(r.Context(), ""), r.PathValue("id"), req)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSONResp(w, http.StatusOK, res)
+	})
 	mux.HandleFunc("DELETE /api/v1/targets/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if _, err := svc.AdminDeleteTarget(r.Context(), svc.effectiveActor(r.Context(), ""), id); err != nil {

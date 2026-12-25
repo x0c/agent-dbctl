@@ -580,7 +580,9 @@ func (s *Service) AdminAddDatabase(ctx context.Context, actor string, req DBAddR
 			tgtInput.RWCredentialID = existingTgt.RWCredentialID
 		}
 		tgtInput.PolicyOverrideID = existingTgt.PolicyOverrideID
-		tgtInput.LinkedSystemIDs = existingTgt.LinkedSystemIDs
+		if len(req.LinkedSystemIDs) == 0 {
+			tgtInput.LinkedSystemIDs = existingTgt.LinkedSystemIDs
+		}
 	}
 
 	tgtRes, err := s.AdminUpsertTarget(ctx, actor, tgtInput, false)
@@ -636,6 +638,524 @@ func (s *Service) AdminAddDatabase(ctx context.Context, actor string, req DBAddR
 	}
 
 	return resp, nil
+}
+
+// AdminUpdateDatabase cohesively updates an existing database Target alongside its System, Instance, and Credentials.
+// When the target's current Instance or Credential is shared with sibling targets, connection/credential edits fork
+// into a dedicated asset rather than mutating sibling databases unexpectedly.
+func (s *Service) AdminUpdateDatabase(ctx context.Context, actor, targetID string, req DBUpdateRequest) (DBAddResponse, error) {
+	actor = s.effectiveActor(ctx, actor)
+	existingTgt, err := s.store.ResolveTargetRecord(ctx, targetID)
+	if err != nil {
+		return DBAddResponse{}, err
+	}
+	if s.IsServerMode() {
+		if err := rbac.Authorize(rbac.PrincipalFromContext(ctx), rbac.ActionTargetWrite, rbac.ResourceScope{
+			SystemID:        existingTgt.OwnerSystemID,
+			LinkedSystemIDs: existingTgt.LinkedSystemIDs,
+			EnvironmentCode: existingTgt.EnvironmentCode,
+		}); err != nil {
+			return DBAddResponse{}, err
+		}
+	}
+
+	var existingInst *types.Instance
+	if existingTgt.InstanceID != "" {
+		if inst, gErr := s.store.GetInstance(ctx, existingTgt.InstanceID); gErr == nil {
+			existingInst = &inst
+		}
+	}
+
+	actions := map[string]string{
+		"system":     "unchanged",
+		"credential": "unchanged",
+		"instance":   "unchanged",
+		"target":     "unchanged",
+	}
+
+	// 1. System resolution / optional inline creation.
+	sysID := existingTgt.OwnerSystemID
+	sysSlug := ""
+	if strings.TrimSpace(req.System) != "" {
+		if sysObj, sErr := s.store.ResolveSystem(ctx, strings.TrimSpace(req.System)); sErr == nil {
+			sysID = sysObj.ID
+			sysSlug = sysObj.Slug
+		} else {
+			slug := sanitizeSlug(req.System)
+			if slug == "" {
+				return DBAddResponse{}, fmt.Errorf("invalid system slug %q", req.System)
+			}
+			sysName := firstNonEmpty(strings.TrimSpace(req.SystemName), titleSlug(slug))
+			sysRes, cErr := s.AdminUpsertSystem(ctx, actor, types.System{
+				Slug: slug,
+				Name: sysName,
+				Tags: []string{},
+			}, false)
+			if cErr != nil {
+				return DBAddResponse{}, cErr
+			}
+			sysID = sysRes.Item.ID
+			sysSlug = sysRes.Item.Slug
+			actions["system"] = sysRes.Action
+		}
+	} else if sysID != "" {
+		if sysObj, sErr := s.store.ResolveSystem(ctx, sysID); sErr == nil {
+			sysSlug = sysObj.Slug
+		}
+	}
+
+	// 2. Environment resolution.
+	envCode := firstNonEmpty(strings.TrimSpace(req.Env), existingTgt.EnvironmentCode)
+	envObj, err := s.store.ResolveEnvironment(ctx, envCode)
+	if err != nil {
+		return DBAddResponse{}, err
+	}
+
+	// 3. NetworkProfile resolution.
+	netID := ""
+	if strings.TrimSpace(req.Network) != "" {
+		np, nErr := s.store.ResolveNetworkProfile(ctx, strings.TrimSpace(req.Network))
+		if nErr != nil {
+			return DBAddResponse{}, nErr
+		}
+		netID = np.ID
+	} else if !req.ConnectionEdited && existingInst != nil {
+		netID = existingInst.NetworkProfileID
+	}
+
+	// 4. Instance resolution / safe exclusive update vs shared fork.
+	allTargets, _ := s.store.ListTargets(ctx)
+	allInstances, _ := s.store.ListInstances(ctx)
+	allNets, _ := s.store.ListNetworkProfiles(ctx)
+
+	instObj := types.Instance{}
+	if existingInst != nil {
+		instObj = *existingInst
+	}
+	if strings.TrimSpace(req.InstanceID) != "" && req.InstanceID != existingTgt.InstanceID && !req.ConnectionEdited {
+		picked, pErr := s.store.ResolveInstance(ctx, strings.TrimSpace(req.InstanceID))
+		if pErr != nil {
+			return DBAddResponse{}, pErr
+		}
+		instObj = picked
+	} else if req.ConnectionEdited || existingInst == nil {
+		engine := firstNonEmpty(strings.TrimSpace(req.Engine), instObj.Engine)
+		if engine == "" {
+			return DBAddResponse{}, fmt.Errorf("engine is required")
+		}
+		if _, ok := s.drivers.Get(engine); !ok {
+			return DBAddResponse{}, fmt.Errorf("unsupported engine %q (run `driver list` to inspect registered engines)", engine)
+		}
+		canonEngine := classify.CanonicalEngine(engine)
+		if s.IsServerMode() && canonEngine == "sqlite" && !s.ServerConfig().AllowSQLiteTargets {
+			return DBAddResponse{}, fmt.Errorf("forbidden: sqlite targets are disabled in server mode")
+		}
+		host := strings.TrimSpace(req.Host)
+		if canonEngine == "sqlite" && host == "" {
+			host = strings.TrimSpace(req.Database)
+		}
+		if host == "" {
+			return DBAddResponse{}, fmt.Errorf("host is required for engine %q", engine)
+		}
+		port := req.Port
+		if canonEngine == "sqlite" {
+			port = 0
+		} else if port <= 0 {
+			port = DefaultPortForEngine(engine)
+		}
+		tlsMode := strings.TrimSpace(req.TLSMode)
+		if canonEngine == "sqlite" {
+			tlsMode = ""
+		}
+
+		connChanged := existingInst == nil ||
+			!strings.EqualFold(existingInst.Engine, engine) ||
+			existingInst.Host != host ||
+			existingInst.Port != port ||
+			existingInst.NetworkProfileID != netID ||
+			existingInst.TLSMode != tlsMode
+
+		if connChanged {
+			instUsers := 0
+			if existingInst != nil {
+				for _, t := range allTargets {
+					if t.InstanceID == existingInst.ID {
+						instUsers++
+					}
+				}
+				for _, other := range allInstances {
+					if other.PrimaryInstanceID == existingInst.ID {
+						instUsers++
+					}
+				}
+			}
+
+			if existingInst != nil && instUsers <= 1 {
+				updated := *existingInst
+				updated.Engine = engine
+				updated.Host = host
+				updated.Port = port
+				updated.NetworkProfileID = netID
+				updated.TLSMode = tlsMode
+				instRes, iErr := s.AdminUpsertInstance(ctx, actor, updated, false)
+				if iErr != nil {
+					return DBAddResponse{}, iErr
+				}
+				instObj = instRes.Item
+				actions["instance"] = instRes.Action
+			} else {
+				var matched *types.Instance
+				for _, cand := range allInstances {
+					if strings.EqualFold(cand.Engine, engine) &&
+						cand.Host == host &&
+						cand.Port == port &&
+						cand.NetworkProfileID == netID &&
+						cand.TLSMode == tlsMode {
+						cCopy := cand
+						matched = &cCopy
+						break
+					}
+				}
+				if matched != nil {
+					instObj = *matched
+				} else {
+					baseName := fmt.Sprintf("%s-%s-%d", sanitizeSlug(engine), sanitizeSlug(host), port)
+					if canonEngine == "sqlite" {
+						baseName = "sqlite-" + sanitizeSlug(filepath.Base(host))
+					}
+					instName := uniqueInstanceName(baseName, allInstances)
+					newInst := types.Instance{
+						Name:             instName,
+						Engine:           engine,
+						Host:             host,
+						Port:             port,
+						Role:             types.RoleStandalone,
+						NetworkProfileID: netID,
+						TLSMode:          tlsMode,
+					}
+					if s.IsServerMode() && sysID != "" && !rbac.IsPlatformAdmin(rbac.PrincipalFromContext(ctx)) {
+						newInst.ScopeType = "system"
+						newInst.ScopeID = sysID
+					}
+					instRes, iErr := s.AdminUpsertInstance(ctx, actor, newInst, false)
+					if iErr != nil {
+						return DBAddResponse{}, iErr
+					}
+					instObj = instRes.Item
+					actions["instance"] = instRes.Action
+				}
+			}
+		}
+	}
+
+	canonEngine := classify.CanonicalEngine(instObj.Engine)
+	dbName := strings.TrimSpace(req.Database)
+	if canonEngine == "sqlite" {
+		if dbName == "" {
+			dbName = instObj.Host
+		} else if req.ConnectionEdited {
+			dbName = instObj.Host
+		}
+	}
+
+	ref := strings.TrimSpace(req.Ref)
+	if ref == "" {
+		if sysSlug == "" {
+			sysSlug = "default"
+		}
+		ref = fmt.Sprintf("%s/%s/%s", sysSlug, envObj.Code, deriveDBLabel(canonEngine, instObj.Host, dbName))
+	}
+
+	// 5. Credential handling (explicit RO/RW binding OR inline edit with shared-credential protection).
+	roCredID := existingTgt.ROCredentialID
+	rwCredID := existingTgt.RWCredentialID
+	var missingSecrets []types.MissingSecretInfo
+
+	if req.CredentialMode == "existing" {
+		roCredID = ""
+		rwCredID = ""
+		if strings.TrimSpace(req.ROCred) != "" {
+			cp, cErr := s.store.ResolveCredentialProfile(ctx, strings.TrimSpace(req.ROCred))
+			if cErr != nil {
+				return DBAddResponse{}, cErr
+			}
+			roCredID = cp.ID
+		}
+		if strings.TrimSpace(req.RWCred) != "" {
+			cp, cErr := s.store.ResolveCredentialProfile(ctx, strings.TrimSpace(req.RWCred))
+			if cErr != nil {
+				return DBAddResponse{}, cErr
+			}
+			rwCredID = cp.ID
+		}
+		missingSecrets = append(missingSecrets, s.BuildMissingSecrets(ctx, []string{roCredID, rwCredID})...)
+	} else if canonEngine == "sqlite" {
+		roCredID = ""
+		rwCredID = ""
+	} else {
+		// Inline credential editing on single-credential or new-credential targets.
+		var primaryCred *types.CredentialProfile
+		primarySlot := ""
+		if existingTgt.RWCredentialID != "" && existingTgt.ROCredentialID == "" {
+			if cp, cErr := s.store.ResolveCredentialProfile(ctx, existingTgt.RWCredentialID); cErr == nil {
+				primaryCred = &cp
+				primarySlot = "rw"
+			}
+		} else if existingTgt.ROCredentialID != "" && existingTgt.RWCredentialID == "" {
+			if cp, cErr := s.store.ResolveCredentialProfile(ctx, existingTgt.ROCredentialID); cErr == nil {
+				primaryCred = &cp
+				primarySlot = "ro"
+			}
+		} else if existingTgt.ROCredentialID != "" && existingTgt.ROCredentialID == existingTgt.RWCredentialID {
+			if cp, cErr := s.store.ResolveCredentialProfile(ctx, existingTgt.ROCredentialID); cErr == nil {
+				primaryCred = &cp
+				primarySlot = "both"
+			}
+		}
+
+		desiredUser := strings.TrimSpace(req.User)
+		desiredAccess := req.AccessLevel
+		if desiredAccess == "" {
+			if primaryCred != nil {
+				desiredAccess = primaryCred.AccessLevel
+			} else if envObj.SafetyTier == types.SafetyTierYOLO {
+				desiredAccess = types.AccessReadWrite
+			} else {
+				desiredAccess = types.AccessReadOnly
+			}
+		}
+		secretUpdate := req.SecretProvided && req.SecretValue != ""
+
+		if primaryCred != nil {
+			changed := desiredUser != primaryCred.Username ||
+				desiredAccess != primaryCred.AccessLevel ||
+				secretUpdate
+			if changed {
+				credUsers := countCredentialReferences(primaryCred.ID, allTargets, allNets)
+				if credUsers <= 1 {
+					updatedCred := *primaryCred
+					updatedCred.Username = desiredUser
+					updatedCred.AccessLevel = desiredAccess
+					cRes, cErr := s.AdminUpsertCredentialProfile(ctx, actor, CredentialUpsertRequest{
+						CredentialProfile: updatedCred,
+						SecretValue:       req.SecretValue,
+						SecretProvided:    secretUpdate,
+					})
+					if cErr != nil {
+						return DBAddResponse{}, cErr
+					}
+					actions["credential"] = cRes.Action
+					missingSecrets = append(missingSecrets, cRes.MissingSecrets...)
+					if desiredAccess == types.AccessReadWrite {
+						rwCredID = cRes.Item.ID
+						if primarySlot == "ro" || primarySlot == "both" {
+							roCredID = ""
+						}
+					} else {
+						roCredID = cRes.Item.ID
+						if primarySlot == "rw" || primarySlot == "both" {
+							rwCredID = ""
+						}
+					}
+				} else {
+					allCreds, _ := s.store.ListCredentialProfiles(ctx)
+					newCredName := uniqueCredentialName(sanitizeSlug(ref)+"-"+string(desiredAccess), allCreds)
+					newCred := types.CredentialProfile{
+						Name:        newCredName,
+						Kind:        types.CredKeychain,
+						AccessLevel: desiredAccess,
+						Username:    desiredUser,
+						ScopeType: func() string {
+							if s.IsServerMode() && sysID != "" {
+								return "system"
+							}
+							return "global"
+						}(),
+						ScopeID: func() string {
+							if s.IsServerMode() && sysID != "" {
+								return sysID
+							}
+							return "global"
+						}(),
+					}
+					cRes, cErr := s.AdminUpsertCredentialProfile(ctx, actor, CredentialUpsertRequest{
+						CredentialProfile: newCred,
+						SecretValue:       req.SecretValue,
+						SecretProvided:    secretUpdate,
+					})
+					if cErr != nil {
+						return DBAddResponse{}, cErr
+					}
+					actions["credential"] = cRes.Action
+					missingSecrets = append(missingSecrets, cRes.MissingSecrets...)
+					if desiredAccess == types.AccessReadWrite {
+						rwCredID = cRes.Item.ID
+						roCredID = ""
+					} else {
+						roCredID = cRes.Item.ID
+						rwCredID = ""
+					}
+				}
+			} else {
+				missingSecrets = append(missingSecrets, s.BuildMissingSecrets(ctx, []string{roCredID, rwCredID})...)
+			}
+		} else if existingTgt.ROCredentialID == "" && existingTgt.RWCredentialID == "" && (desiredUser != "" || secretUpdate) {
+			allCreds, _ := s.store.ListCredentialProfiles(ctx)
+			newCredName := uniqueCredentialName(sanitizeSlug(ref)+"-"+string(desiredAccess), allCreds)
+			newCred := types.CredentialProfile{
+				Name:        newCredName,
+				Kind:        types.CredKeychain,
+				AccessLevel: desiredAccess,
+				Username:    desiredUser,
+				ScopeType: func() string {
+					if s.IsServerMode() && sysID != "" {
+						return "system"
+					}
+					return "global"
+				}(),
+				ScopeID: func() string {
+					if s.IsServerMode() && sysID != "" {
+						return sysID
+					}
+					return "global"
+				}(),
+			}
+			cRes, cErr := s.AdminUpsertCredentialProfile(ctx, actor, CredentialUpsertRequest{
+				CredentialProfile: newCred,
+				SecretValue:       req.SecretValue,
+				SecretProvided:    secretUpdate,
+			})
+			if cErr != nil {
+				return DBAddResponse{}, cErr
+			}
+			actions["credential"] = cRes.Action
+			missingSecrets = append(missingSecrets, cRes.MissingSecrets...)
+			if desiredAccess == types.AccessReadWrite {
+				rwCredID = cRes.Item.ID
+			} else {
+				roCredID = cRes.Item.ID
+			}
+		} else {
+			missingSecrets = append(missingSecrets, s.BuildMissingSecrets(ctx, []string{roCredID, rwCredID})...)
+		}
+	}
+
+	// 6. Persist updated Target preserving ID and policy override.
+	linkedIDs := existingTgt.LinkedSystemIDs
+	if req.LinkedSystemIDs != nil {
+		linkedIDs = make([]string, 0, len(req.LinkedSystemIDs))
+		for _, lid := range req.LinkedSystemIDs {
+			trimmed := strings.TrimSpace(lid)
+			if trimmed != "" && trimmed != sysID {
+				linkedIDs = append(linkedIDs, trimmed)
+			}
+		}
+	}
+	status := req.Status
+	if status == "" {
+		status = existingTgt.Status
+	}
+
+	tgtInput := types.Target{
+		ID:               existingTgt.ID,
+		Ref:              ref,
+		Alias:            strings.TrimSpace(req.Alias),
+		OwnerSystemID:    sysID,
+		LinkedSystemIDs:  linkedIDs,
+		EnvironmentCode:  envObj.Code,
+		InstanceID:       instObj.ID,
+		DatabaseName:     dbName,
+		ROCredentialID:   roCredID,
+		RWCredentialID:   rwCredID,
+		PolicyOverrideID: existingTgt.PolicyOverrideID,
+		Status:           status,
+		Description:      strings.TrimSpace(req.Description),
+	}
+
+	tgtRes, err := s.AdminUpsertTarget(ctx, actor, tgtInput, false)
+	if err != nil {
+		return DBAddResponse{}, err
+	}
+	actions["target"] = tgtRes.Action
+
+	detail, err := s.ResolveTarget(ctx, tgtRes.Item.Ref, "")
+	if err != nil {
+		return DBAddResponse{}, err
+	}
+	overall := tgtRes.Action
+	if overall == "unchanged" && (actions["system"] != "unchanged" || actions["credential"] != "unchanged" || actions["instance"] != "unchanged") {
+		overall = "updated"
+	}
+
+	summary := SummarizeTarget(detail)
+	resp := DBAddResponse{
+		DryRun:         false,
+		Status:         overall,
+		AccessLevel:    summarizeTargetAccessLevel(detail.Target.ROCredentialID, detail.Target.RWCredentialID, summary.Writable),
+		Target:         summary,
+		Actions:        actions,
+		MissingSecrets: missingSecrets,
+	}
+
+	if req.Test {
+		if len(missingSecrets) > 0 {
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("Live connectivity test skipped because credential %q has no secret stored yet.", missingSecrets[0].Name))
+		} else {
+			ping := s.PingTarget(ctx, detail)
+			resp.Ping = &ping
+			if !ping.Reachable {
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("Target saved, but connectivity probe failed: %s", ping.Error))
+			}
+		}
+	}
+	return resp, nil
+}
+
+func countCredentialReferences(credID string, targets []types.Target, nets []types.NetworkProfile) int {
+	count := 0
+	for _, t := range targets {
+		if t.ROCredentialID == credID || t.RWCredentialID == credID {
+			count++
+		}
+	}
+	for _, n := range nets {
+		if n.BastionCredentialID == credID {
+			count++
+		}
+	}
+	return count
+}
+
+func uniqueInstanceName(base string, existing []types.Instance) string {
+	used := make(map[string]bool, len(existing))
+	for _, item := range existing {
+		used[strings.ToLower(item.Name)] = true
+	}
+	if !used[strings.ToLower(base)] {
+		return base
+	}
+	for i := 2; ; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if !used[strings.ToLower(cand)] {
+			return cand
+		}
+	}
+}
+
+func uniqueCredentialName(base string, existing []types.CredentialProfile) string {
+	used := make(map[string]bool, len(existing))
+	for _, item := range existing {
+		used[strings.ToLower(item.Name)] = true
+	}
+	if !used[strings.ToLower(base)] {
+		return base
+	}
+	for i := 2; ; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if !used[strings.ToLower(cand)] {
+			return cand
+		}
+	}
 }
 
 // AdminApplyTopology previews (--dry-run) or atomically imports a TopologyBundle and flags missing Keychain secrets.

@@ -3,6 +3,7 @@ import {
   Button,
   type ColumnDef,
   ConfirmAction,
+  CopyButton,
   DataTable,
   DropdownMenu,
   DropdownMenuContent,
@@ -15,6 +16,10 @@ import {
   LoadingButton,
   Notice,
   PageHeader,
+  PasswordInput,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Select,
   SelectContent,
   SelectItem,
@@ -71,7 +76,7 @@ import { MetaBadge } from './MetaBadge'
 export type CatalogSubTab = 'targets' | 'systems' | 'instances' | 'networks' | 'credentials'
 type PrimaryTab = 'targets' | 'systems'
 type ResourceKind = 'instances' | 'networks' | 'credentials'
-type DialogKind = 'add-db' | 'targets' | 'systems' | 'instances' | 'networks' | 'credentials' | 'topology'
+type DialogKind = 'database' | 'systems' | 'instances' | 'networks' | 'credentials' | 'topology'
 
 const ALL_SYSTEMS = '__all__'
 
@@ -117,6 +122,58 @@ const DEFAULT_ENGINE_PORTS: Record<string, number> = {
   sqlite: 0,
 }
 
+interface DatabaseFormState {
+  dsn: string
+  engine: string
+  host: string
+  port: number
+  database: string
+  systemChoice: string
+  newSystemSlug: string
+  linkedSystemIds: string[]
+  env: string
+  alias: string
+  ref: string
+  description: string
+  status: TargetRecord['status']
+  instanceChoice: string
+  network: string
+  tlsMode: string
+  credMode: 'inline' | 'existing'
+  user: string
+  secret_value: string
+  access_level: 'read_only' | 'read_write'
+  roCredId: string
+  rwCredId: string
+  testOnSave: boolean
+}
+
+const EMPTY_DB_FORM: DatabaseFormState = {
+  dsn: '',
+  engine: 'postgres',
+  host: '127.0.0.1',
+  port: 5432,
+  database: '',
+  systemChoice: '__new__',
+  newSystemSlug: '',
+  linkedSystemIds: [],
+  env: 'dev',
+  alias: '',
+  ref: '',
+  description: '',
+  status: 'active',
+  instanceChoice: '__auto__',
+  network: '',
+  tlsMode: '',
+  credMode: 'inline',
+  user: '',
+  secret_value: '',
+  access_level: 'read_only',
+  roCredId: '',
+  rwCredId: '',
+  testOnSave: false,
+}
+
 export function CatalogTab({
   catalog,
   currentUser,
@@ -147,6 +204,7 @@ export function CatalogTab({
   const [instances, setInstances] = useState<InstanceRecord[]>([])
   const [targets, setTargets] = useState<TargetDetail[]>([])
   const [pingByTargetRef, setPingByTargetRef] = useState<Record<string, PingResult>>({})
+  const [openErrorPopoverRef, setOpenErrorPopoverRef] = useState<string | null>(null)
   const [testingAll, setTestingAll] = useState(false)
   const [testingTargetId, setTestingTargetId] = useState<string | null>(null)
   const [testingInstanceId, setTestingInstanceId] = useState<string | null>(null)
@@ -158,26 +216,12 @@ export function CatalogTab({
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
 
-  const [addMode, setAddMode] = useState<'fields' | 'uri'>('fields')
-  const [showAddAdvanced, setShowAddAdvanced] = useState(false)
-  const [addForm, setAddForm] = useState({
-    dsn: '',
-    engine: 'postgres',
-    host: '127.0.0.1',
-    port: 5432,
-    database: '',
-    user: '',
-    secret_value: '',
-    systemChoice: '__new__',
-    newSystemSlug: '',
-    env: 'dev',
-    alias: '',
-    ref: '',
-    network: '',
-    existingCred: '',
-    access_level: 'read_only' as 'read_only' | 'read_write',
-    testOnSave: false,
-  })
+  const [editingTarget, setEditingTarget] = useState<TargetDetail | null>(null)
+  const [dbMode, setDbMode] = useState<'fields' | 'uri'>('fields')
+  const [showDbAdvanced, setShowDbAdvanced] = useState(false)
+  const [dbForm, setDbForm] = useState<DatabaseFormState>(EMPTY_DB_FORM)
+  const [pendingRevealRef, setPendingRevealRef] = useState<string | null>(null)
+
   const [sysForm, setSysForm] = useState({ id: '', slug: '', name: '', owner: '', description: '', tags: '', workspace_paths: '', git_remotes: '' })
   const [netForm, setNetForm] = useState<Partial<NetworkProfileRecord>>({
     id: '',
@@ -211,20 +255,6 @@ export function CatalogTab({
     primary_instance_id: '',
     network_profile_id: '',
     tls_mode: 'prefer',
-  })
-  const [targetForm, setTargetForm] = useState<Partial<TargetRecord>>({
-    id: '',
-    ref: '',
-    alias: '',
-    owner_system_id: '',
-    linked_system_ids: [],
-    environment_code: 'dev',
-    instance_id: '',
-    database_name: '',
-    ro_credential_id: '',
-    rw_credential_id: '',
-    status: 'active',
-    description: '',
   })
 
   const [discoverSheet, setDiscoverSheet] = useState<{
@@ -288,6 +318,27 @@ export function CatalogTab({
     setDialog('credentials')
   }, [deepLinkCredential, credentials])
 
+  useEffect(() => {
+    if (!pendingRevealRef) return
+    const exists = targets.some((item) => item.target.ref === pendingRevealRef)
+    if (!exists) return
+    const targetRef = pendingRevealRef
+    setPendingRevealRef(null)
+    requestAnimationFrame(() => {
+      const el = document.querySelector(`[data-target-ref="${CSS.escape(targetRef)}"]`)
+      if (el instanceof HTMLElement) {
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' })
+      }
+    })
+  }, [pendingRevealRef, targets])
+
+  const credById = useMemo(() => {
+    const map = new Map<string, CredentialProfileRecord>()
+    for (const c of credentials) map.set(c.id, c)
+    return map
+  }, [credentials])
+
   const filteredTargets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return targets.filter((d) => {
@@ -304,12 +355,86 @@ export function CatalogTab({
     })
   }, [targets, systemFilter, searchQuery])
 
+  const defaultAccessForEnv = (envCode: string): 'read_only' | 'read_write' => {
+    const matched = envs.find((e) => e.code === envCode)
+    return matched?.safety_tier === 'yolo' ? 'read_write' : 'read_only'
+  }
+
+  const editingPrimaryCred = useMemo<CredentialProfileRecord | null>(() => {
+    if (!editingTarget) return null
+    const roId = editingTarget.target.ro_credential_id
+    const rwId = editingTarget.target.rw_credential_id
+    if (roId && rwId && roId !== rwId) return null
+    const id = rwId || roId
+    if (!id) return null
+    return credById.get(id) ?? editingTarget.rw_credential ?? editingTarget.ro_credential ?? null
+  }, [editingTarget, credById])
+
+  const editingInstanceUsageCount = useMemo(() => {
+    const instId = editingTarget?.instance?.id
+    if (!instId) return 0
+    return targets.filter((item) => item.target.instance_id === instId).length
+  }, [editingTarget, targets])
+
+  const editingCredUsageCount = useMemo(() => {
+    if (!editingPrimaryCred) return 0
+    const cid = editingPrimaryCred.id
+    return targets.filter(
+      (item) => item.target.ro_credential_id === cid || item.target.rw_credential_id === cid,
+    ).length
+  }, [editingPrimaryCred, targets])
+
+  const isEditingConnectionModified = useMemo(() => {
+    if (!editingTarget?.instance) return false
+    const orig = editingTarget.instance
+    const curPort = dbForm.engine === 'sqlite' ? 0 : dbForm.port
+    const curTls = dbForm.engine === 'sqlite' ? '' : dbForm.tlsMode
+    const curNet = dbForm.engine === 'sqlite' ? '' : dbForm.network
+    return (
+      orig.engine !== dbForm.engine ||
+      orig.host !== dbForm.host.trim() ||
+      (orig.port || 0) !== (curPort || 0) ||
+      (orig.network_profile_id ?? '') !== curNet ||
+      (orig.tls_mode ?? '') !== curTls
+    )
+  }, [editingTarget, dbForm])
+
+  const isEditingCredModified = useMemo(() => {
+    if (!editingTarget || dbForm.credMode !== 'inline' || dbForm.engine === 'sqlite') return false
+    if (!editingPrimaryCred) {
+      return dbForm.user.trim() !== '' || dbForm.secret_value !== ''
+    }
+    return (
+      (editingPrimaryCred.username ?? '') !== dbForm.user.trim() ||
+      editingPrimaryCred.access_level !== dbForm.access_level ||
+      dbForm.secret_value !== ''
+    )
+  }, [editingTarget, editingPrimaryCred, dbForm])
+
   const defaultTargetForInstance = (instId: string): TargetRecord | undefined =>
-    targets.find((t) => t.target.instance_id === instId && (t.target.ro_credential_id || t.target.rw_credential_id))?.target
+    targets.find((item) => item.target.instance_id === instId && (item.target.ro_credential_id || item.target.rw_credential_id))?.target
 
   const defaultCredForInstance = (instId: string): string => {
-    const t = defaultTargetForInstance(instId)
-    return t?.ro_credential_id || t?.rw_credential_id || ''
+    const found = defaultTargetForInstance(instId)
+    return found?.ro_credential_id || found?.rw_credential_id || ''
+  }
+
+  const runTestTarget = async (detail: TargetDetail) => {
+    setTestingTargetId(detail.target.id)
+    try {
+      const res = await api.testTarget(detail.target.id)
+      setPingByTargetRef((prev) => ({ ...prev, [detail.target.ref]: res }))
+      if (res.reachable) {
+        setOpenErrorPopoverRef((cur) => (cur === detail.target.ref ? null : cur))
+        toast.success(t('catalog.reachableToast', { ms: res.latency_ms, ver: res.server_version || '?' }))
+      } else {
+        toast.error(res.error || t('catalog.unreachable'))
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t('catalog.pingFailed'))
+    } finally {
+      setTestingTargetId(null)
+    }
   }
 
   const runTestAll = async () => {
@@ -334,7 +459,7 @@ export function CatalogTab({
   }
 
   const runDiscover = async (inst: InstanceRecord, credId: string) => {
-    const defTgt = targets.find((t) => t.target.instance_id === inst.id && (t.target.ro_credential_id === credId || t.target.rw_credential_id === credId))
+    const defTgt = targets.find((item) => item.target.instance_id === inst.id && (item.target.ro_credential_id === credId || item.target.rw_credential_id === credId))
     const dbName = defTgt?.target.database_name || ''
     setDiscoverSheet({ instance: inst, credentialId: credId, databases: [], loading: true, error: null })
     try {
@@ -438,66 +563,187 @@ export function CatalogTab({
       return
     }
     const defSys = systemFilter !== ALL_SYSTEMS ? systemFilter : (systems[0]?.id ?? '__new__')
-    setAddMode('fields')
-    setShowAddAdvanced(false)
-    setAddForm({
-      dsn: '',
-      engine: 'postgres',
-      host: '127.0.0.1',
-      port: 5432,
-      database: '',
-      user: '',
-      secret_value: '',
+    const defEnv = envs[0]?.code ?? 'dev'
+    setEditingTarget(null)
+    setDbMode('fields')
+    setShowDbAdvanced(false)
+    setDbForm({
+      ...EMPTY_DB_FORM,
       systemChoice: defSys,
+      env: defEnv,
+      access_level: defaultAccessForEnv(defEnv),
+    })
+    setDialog('database')
+  }
+
+  const openEditDatabase = (detail: TargetDetail) => {
+    setFormError(null)
+    setOpenErrorPopoverRef(null)
+    const inst = detail.instance
+    const engine = inst?.engine ?? 'postgres'
+    const roId = detail.target.ro_credential_id ?? ''
+    const rwId = detail.target.rw_credential_id ?? ''
+    const hasDualCreds = Boolean(roId && rwId && roId !== rwId)
+    const singleId = rwId || roId
+    const primaryCred = singleId
+      ? (credById.get(singleId) ?? detail.rw_credential ?? detail.ro_credential ?? null)
+      : null
+
+    setEditingTarget(detail)
+    setDbMode('fields')
+    setShowDbAdvanced(false)
+    setDbForm({
+      dsn: '',
+      engine,
+      host: inst?.host ?? '',
+      port: engine === 'sqlite' ? 0 : (inst?.port ?? DEFAULT_ENGINE_PORTS[engine] ?? 5432),
+      database: detail.target.database_name ?? '',
+      systemChoice: detail.target.owner_system_id || (systems[0]?.id ?? '__new__'),
       newSystemSlug: '',
-      env: envs[0]?.code ?? 'dev',
-      alias: '',
-      ref: '',
-      network: '',
-      existingCred: '',
-      access_level: 'read_only',
+      linkedSystemIds: detail.target.linked_system_ids ?? [],
+      env: detail.target.environment_code || (envs[0]?.code ?? 'dev'),
+      alias: detail.target.alias ?? '',
+      ref: detail.target.ref ?? '',
+      description: detail.target.description ?? '',
+      status: detail.target.status ?? 'active',
+      instanceChoice: inst?.id ?? '__auto__',
+      network: inst?.network_profile_id ?? '',
+      tlsMode: inst?.tls_mode ?? '',
+      credMode: hasDualCreds ? 'existing' : 'inline',
+      user: primaryCred?.username ?? '',
+      secret_value: '',
+      access_level: primaryCred?.access_level ?? defaultAccessForEnv(detail.target.environment_code),
+      roCredId: roId,
+      rwCredId: rwId,
       testOnSave: false,
     })
-    setDialog('add-db')
+    setDialog('database')
+  }
+
+  const openAttachDiscovered = (inst: InstanceRecord, dbName: string, credId: string) => {
+    const defSys = systemFilter !== ALL_SYSTEMS ? systemFilter : (systems[0]?.id ?? '__new__')
+    const sysSlug = systems.find((s) => s.id === defSys)?.slug ?? 'system'
+    const defEnv = envs[0]?.code ?? 'dev'
+    const pickedCred = credId ? credById.get(credId) : undefined
+    const isRW = pickedCred?.access_level === 'read_write'
+    setFormError(null)
+    setEditingTarget(null)
+    setDbMode('fields')
+    setShowDbAdvanced(true)
+    setDbForm({
+      ...EMPTY_DB_FORM,
+      engine: inst.engine,
+      host: inst.host,
+      port: inst.engine === 'sqlite' ? 0 : (inst.port || DEFAULT_ENGINE_PORTS[inst.engine] || 5432),
+      database: dbName,
+      systemChoice: defSys,
+      env: defEnv,
+      ref: `${sysSlug}/${defEnv}/${dbName.replace(/[^A-Za-z0-9_-]/g, '_')}`,
+      instanceChoice: inst.id,
+      network: inst.network_profile_id ?? '',
+      tlsMode: inst.tls_mode ?? '',
+      credMode: credId ? 'existing' : 'inline',
+      roCredId: credId && !isRW ? credId : '',
+      rwCredId: credId && isRW ? credId : '',
+      access_level: pickedCred?.access_level ?? defaultAccessForEnv(defEnv),
+    })
+    setDiscoverSheet(null)
+    setDialog('database')
   }
 
   const handleSave = async () => {
     setSaving(true)
     setFormError(null)
     try {
-      if (dialog === 'add-db') {
-        const systemSlug = addForm.systemChoice === '__new__' ? addForm.newSystemSlug.trim() : addForm.systemChoice
-        const isSQLite = addMode === 'fields' && addForm.engine === 'sqlite'
+      if (dialog === 'database') {
+        const systemSlug = dbForm.systemChoice === '__new__' ? dbForm.newSystemSlug.trim() : dbForm.systemChoice
+        const isSQLite = dbForm.engine === 'sqlite'
+
+        if (editingTarget) {
+          const pickedDifferentInstance =
+            dbForm.instanceChoice !== '__auto__' &&
+            dbForm.instanceChoice !== (editingTarget.instance?.id ?? '') &&
+            !isEditingConnectionModified
+          const res = await api.updateDatabase(editingTarget.target.id, {
+            ref: dbForm.ref.trim() || undefined,
+            alias: dbForm.alias.trim(),
+            description: dbForm.description.trim(),
+            status: dbForm.status,
+            system: systemSlug || undefined,
+            linked_system_ids: dbForm.linkedSystemIds,
+            env: dbForm.env,
+            database: isSQLite ? dbForm.host.trim() : dbForm.database.trim(),
+            instance_id: pickedDifferentInstance ? dbForm.instanceChoice : undefined,
+            engine: dbForm.engine,
+            host: dbForm.host.trim(),
+            port: isSQLite ? 0 : dbForm.port,
+            network: isSQLite ? '' : dbForm.network,
+            tls_mode: isSQLite ? '' : dbForm.tlsMode,
+            connection_edited: isEditingConnectionModified,
+            credential_mode: isSQLite ? 'inline' : dbForm.credMode,
+            user: dbForm.user.trim(),
+            access_level: dbForm.access_level,
+            secret_value: dbForm.secret_value,
+            secret_provided: dbForm.secret_value !== '',
+            ro_cred: dbForm.roCredId,
+            rw_cred: dbForm.rwCredId,
+            test: dbForm.testOnSave,
+          })
+          setDialog(null)
+          setEditingTarget(null)
+          if (res.ping) {
+            setPingByTargetRef((prev) => ({ ...prev, [res.target.ref]: res.ping! }))
+            if (res.ping.reachable) {
+              toast.success(t('catalog.reachableToast', { ms: res.ping.latency_ms, ver: res.ping.server_version || '?' }))
+            } else {
+              toast.error(res.ping.error || t('catalog.unreachable'))
+            }
+          } else {
+            toast.success(t('common.saved'))
+          }
+          await loadAll()
+          return
+        }
+
+        const isCreateSQLite = dbMode === 'fields' && dbForm.engine === 'sqlite'
         const res = await api.addDatabase({
-          ...(addMode === 'uri'
-            ? { dsn: addForm.dsn.trim() }
+          ...(dbMode === 'uri'
+            ? { dsn: dbForm.dsn.trim() }
             : {
-                engine: addForm.engine,
-                host: addForm.host.trim(),
-                port: isSQLite ? 0 : addForm.port,
-                database: addForm.database.trim(),
-                ...(isSQLite
+                engine: dbForm.engine,
+                host: dbForm.host.trim(),
+                port: isCreateSQLite ? 0 : dbForm.port,
+                database: isCreateSQLite ? dbForm.host.trim() : dbForm.database.trim(),
+                tls_mode: isCreateSQLite ? undefined : dbForm.tlsMode || undefined,
+                ...(isCreateSQLite || dbForm.credMode === 'existing'
                   ? {}
                   : {
-                      user: addForm.user.trim(),
-                      secret_value: addForm.secret_value,
-                      secret_provided: addForm.secret_value !== '',
+                      user: dbForm.user.trim(),
+                      secret_value: dbForm.secret_value,
+                      secret_provided: dbForm.secret_value !== '',
                     }),
               }),
           system: systemSlug || undefined,
-          env: addForm.env,
-          alias: addForm.alias.trim() || undefined,
-          ref: addForm.ref.trim() || undefined,
-          network: addForm.network || undefined,
-          ...(addForm.existingCred
-            ? addForm.access_level === 'read_write'
-              ? { rw_cred: addForm.existingCred }
-              : { ro_cred: addForm.existingCred }
-            : { access_level: addForm.access_level }),
-          test: addForm.testOnSave,
+          linked_system_ids: dbForm.linkedSystemIds.length > 0 ? dbForm.linkedSystemIds : undefined,
+          env: dbForm.env,
+          alias: dbForm.alias.trim() || undefined,
+          ref: dbForm.ref.trim() || undefined,
+          description: dbForm.description.trim() || undefined,
+          status: dbForm.status,
+          network: isCreateSQLite ? undefined : dbForm.network || undefined,
+          instance: dbForm.instanceChoice !== '__auto__' ? dbForm.instanceChoice : undefined,
+          ...(dbForm.credMode === 'existing'
+            ? {
+                ro_cred: dbForm.roCredId || undefined,
+                rw_cred: dbForm.rwCredId || undefined,
+              }
+            : { access_level: dbForm.access_level }),
+          test: dbForm.testOnSave,
         })
         setDialog(null)
+        setPendingRevealRef(res.target.ref)
         if (res.ping) {
+          setPingByTargetRef((prev) => ({ ...prev, [res.target.ref]: res.ping! }))
           if (res.ping.reachable) {
             toast.success(t('catalog.reachableToast', { ms: res.ping.latency_ms, ver: res.ping.server_version || '?' }))
           } else {
@@ -526,8 +772,6 @@ export function CatalogTab({
         await api.saveCredential(credForm)
       } else if (dialog === 'instances') {
         await api.saveInstance(instForm)
-      } else if (dialog === 'targets') {
-        await api.saveTarget(targetForm)
       } else if (dialog === 'topology') {
         await api.importTopology(topologyText)
         await onRefreshBootstrap()
@@ -547,10 +791,20 @@ export function CatalogTab({
       accessorKey: 'target.ref',
       header: t('catalog.col.target'),
       cell: ({ row }) => (
-        <div className="flex max-w-[250px] items-center gap-1.5" title={row.original.target.database_name}>
-          <span className="truncate font-mono text-xs font-semibold">{row.original.target.ref}</span>
+        <div
+          data-target-ref={row.original.target.ref}
+          className="flex max-w-[240px] min-w-0 items-center gap-1.5"
+          title={`${row.original.target.ref}${row.original.target.database_name ? ` (${row.original.target.database_name})` : ''}`}
+        >
+          <span className="min-w-0 truncate font-mono text-xs font-semibold">{row.original.target.ref}</span>
           {row.original.target.alias && (
-            <Badge variant="outline" className="shrink-0 font-mono text-[11px]">{row.original.target.alias}</Badge>
+            <Badge
+              variant="outline"
+              className="max-w-[100px] shrink-0 justify-start font-mono text-[11px]"
+              title={row.original.target.alias}
+            >
+              <span className="truncate">{row.original.target.alias}</span>
+            </Badge>
           )}
         </div>
       ),
@@ -559,7 +813,7 @@ export function CatalogTab({
       id: 'system',
       header: t('catalog.col.system'),
       cell: ({ row }) => (
-        <span className="block max-w-[110px] truncate font-mono text-xs">
+        <span className="block max-w-[96px] truncate font-mono text-xs">
           {row.original.owner_system?.slug ?? row.original.target.owner_system_id}
           {(row.original.linked_systems?.length ?? 0) > 0 && ` (+${row.original.linked_systems?.length})`}
         </span>
@@ -580,22 +834,76 @@ export function CatalogTab({
       id: 'health',
       header: t('catalog.col.status'),
       cell: ({ row }) => {
-        const p = pingByTargetRef[row.original.target.ref]
+        const ref = row.original.target.ref
+        const p = pingByTargetRef[ref]
         if (!p) {
           return <span className="font-mono text-xs text-muted-foreground">{row.original.target.status}</span>
         }
-        return p.reachable ? (
-          <StatusDot tone="success">
-            <span className="font-mono text-xs" title={p.server_version || ''}>
-              {p.latency_ms}ms
-            </span>
-          </StatusDot>
-        ) : (
-          <StatusDot tone="danger">
-            <span className="max-w-[240px] truncate font-mono text-xs text-red-700" title={p.error || t('catalog.unreachable')}>
-              {p.error ? `${t('catalog.unreachable')}: ${p.error}` : t('catalog.unreachable')}
-            </span>
-          </StatusDot>
+        if (p.reachable) {
+          return (
+            <StatusDot tone="success">
+              <span className="font-mono text-xs tabular-nums" title={p.server_version || ''}>
+                {p.latency_ms}ms
+              </span>
+            </StatusDot>
+          )
+        }
+        const errText = p.error || t('catalog.unreachable')
+        const isOpen = openErrorPopoverRef === ref
+        return (
+          <Popover
+            open={isOpen}
+            onOpenChange={(open) => setOpenErrorPopoverRef(open ? ref : null)}
+          >
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label={t('catalog.pingDetailsAria', { ref })}
+                title={errText}
+                className="inline-flex max-w-[140px] cursor-pointer items-center gap-1 rounded-md border border-destructive/25 bg-destructive/5 px-2 py-0.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-foreground"
+              >
+                <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-destructive" />
+                <span className="min-w-0 truncate">{t('catalog.unreachable')}</span>
+                <ChevronDown className="size-3 shrink-0 opacity-70" aria-hidden />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-80 space-y-2.5 p-3.5 sm:w-96">
+              <div className="flex items-center justify-between gap-2">
+                <StatusDot tone="danger">{t('catalog.pingErrorTitle')}</StatusDot>
+                <CopyButton
+                  value={errText}
+                  label={t('access.copy')}
+                  copiedLabel={t('access.copied')}
+                  copyFailedLabel={t('access.copyFailed')}
+                  className="size-7"
+                />
+              </div>
+              <pre className="max-h-40 overflow-y-auto rounded-md border border-border bg-muted/40 p-2.5 font-mono text-xs leading-relaxed break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground">
+                {errText}
+              </pre>
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setOpenErrorPopoverRef(null)
+                    void runTestTarget(row.original)
+                  }}
+                >
+                  <Wifi className="size-3.5" />
+                  {t('catalog.retest')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => openEditDatabase(row.original)}
+                >
+                  {t('catalog.editToFix')}
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
         )
       },
     },
@@ -603,27 +911,12 @@ export function CatalogTab({
       id: 'actions',
       header: '',
       cell: ({ row }) => (
-        <div className="flex justify-end gap-1.5">
+        <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <LoadingButton
             size="sm"
             variant="outline"
             pending={testingTargetId === row.original.target.id}
-            onClick={async () => {
-              setTestingTargetId(row.original.target.id)
-              try {
-                const res = await api.testTarget(row.original.target.id)
-                setPingByTargetRef((prev) => ({ ...prev, [row.original.target.ref]: res }))
-                if (res.reachable) {
-                  toast.success(t('catalog.reachableToast', { ms: res.latency_ms, ver: res.server_version || '?' }))
-                } else {
-                  toast.error(res.error || t('catalog.unreachable'))
-                }
-              } catch (e) {
-                toast.error(e instanceof Error ? e.message : t('catalog.pingFailed'))
-              } finally {
-                setTestingTargetId(null)
-              }
-            }}
+            onClick={() => void runTestTarget(row.original)}
           >
             <Wifi className="size-3.5" />
             {t('catalog.test')}
@@ -631,11 +924,7 @@ export function CatalogTab({
           <Button
             size="sm"
             variant="outline"
-            onClick={() => {
-              setFormError(null)
-              setTargetForm({ ...row.original.target })
-              setDialog('targets')
-            }}
+            onClick={() => openEditDatabase(row.original)}
           >
             {t('common.edit')}
           </Button>
@@ -699,7 +988,7 @@ export function CatalogTab({
       id: 'actions',
       header: '',
       cell: ({ row }) => (
-        <div className="flex justify-end gap-1.5">
+        <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <Button
             size="sm"
             variant="outline"
@@ -782,7 +1071,7 @@ export function CatalogTab({
       id: 'actions',
       header: '',
       cell: ({ row }) => (
-        <div className="flex justify-end gap-1.5">
+        <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <LoadingButton
             size="sm"
             variant="outline"
@@ -855,7 +1144,7 @@ export function CatalogTab({
       id: 'actions',
       header: '',
       cell: ({ row }) => (
-        <div className="flex justify-end gap-1.5">
+        <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <Button size="sm" variant="outline" onClick={() => { setFormError(null); setNetForm({ ...row.original }); setDialog('networks') }}>{t('common.edit')}</Button>
           <ConfirmAction trigger={<Button size="sm" variant="ghost">{t('common.delete')}</Button>} title={t('catalog.deleteItemTitle', { name: row.original.name })} confirmLabel={t('common.delete')} cancelLabel={t('common.cancel')} destructive onConfirm={async () => { await api.deleteNetworkProfile(row.original.id); await loadAll() }} />
         </div>
@@ -872,13 +1161,26 @@ export function CatalogTab({
       id: 'actions',
       header: '',
       cell: ({ row }) => (
-        <div className="flex justify-end gap-1.5">
+        <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <Button size="sm" variant="outline" onClick={() => { setFormError(null); setMultilineSecret(false); setCredForm({ ...row.original, secret_value: '' }); setDialog('credentials') }}>{t('common.edit')}</Button>
           <ConfirmAction trigger={<Button size="sm" variant="ghost">{t('common.delete')}</Button>} title={t('catalog.deleteItemTitle', { name: row.original.name })} confirmLabel={t('common.delete')} cancelLabel={t('common.cancel')} destructive onConfirm={async () => { await api.deleteCredential(row.original.id); await loadAll() }} />
         </div>
       ),
     },
   ]
+
+  const isExternalPrimaryCred = Boolean(
+    editingTarget &&
+      dbForm.credMode === 'inline' &&
+      editingPrimaryCred &&
+      editingPrimaryCred.kind !== 'keychain',
+  )
+
+  const passwordPlaceholder = editingTarget
+    ? editingPrimaryCred?.has_secret
+      ? t('catalog.addDb.passwordKeep')
+      : t('catalog.addDb.passwordMissing')
+    : t('catalog.addDb.passwordPh')
 
   return (
     <div className="space-y-5">
@@ -1009,49 +1311,57 @@ export function CatalogTab({
       </Tabs>
 
       <FormDialog
-        open={dialog === 'add-db'}
-        onOpenChange={(o) => !o && setDialog(null)}
-        title={t('catalog.dialog.addDb')}
+        open={dialog === 'database'}
+        onOpenChange={(o) => {
+          if (!o) {
+            setDialog(null)
+            setEditingTarget(null)
+          }
+        }}
+        title={editingTarget ? t('catalog.dialog.editDb') : t('catalog.dialog.addDb')}
         submitLabel={t('common.save')}
         cancelLabel={t('common.cancel')}
         error={formError}
         pending={saving}
         onSubmit={handleSave}
       >
-        <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-muted/40 p-1">
-          <Button
-            type="button"
-            size="sm"
-            variant={addMode === 'fields' ? 'default' : 'ghost'}
-            className="h-7 text-xs"
-            onClick={() => setAddMode('fields')}
-          >
-            {t('catalog.addDb.modeFields')}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={addMode === 'uri' ? 'default' : 'ghost'}
-            className="h-7 text-xs"
-            onClick={() => setAddMode('uri')}
-          >
-            {t('catalog.addDb.modeUri')}
-          </Button>
-        </div>
+        {!editingTarget && (
+          <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-muted/40 p-1">
+            <Button
+              type="button"
+              size="sm"
+              variant={dbMode === 'fields' ? 'default' : 'ghost'}
+              className="h-7 text-xs"
+              onClick={() => setDbMode('fields')}
+            >
+              {t('catalog.addDb.modeFields')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={dbMode === 'uri' ? 'default' : 'ghost'}
+              className="h-7 text-xs"
+              onClick={() => setDbMode('uri')}
+            >
+              {t('catalog.addDb.modeUri')}
+            </Button>
+          </div>
+        )}
 
-        {addMode === 'uri' ? (
+        {!editingTarget && dbMode === 'uri' ? (
           <div className="grid gap-3 sm:grid-cols-[1fr_160px]">
-            <FormField label={t('catalog.addDb.dsn')}>
+            <FormField label={t('catalog.addDb.dsn')} htmlFor="db-dsn">
               <Input
-                value={addForm.dsn}
-                onChange={(e) => setAddForm((p) => ({ ...p, dsn: e.target.value }))}
+                id="db-dsn"
+                value={dbForm.dsn}
+                onChange={(e) => setDbForm((p) => ({ ...p, dsn: e.target.value }))}
                 placeholder={t('catalog.addDb.dsnPh')}
                 className="font-mono text-xs"
               />
             </FormField>
-            <FormField label={t('catalog.field.environment')}>
-              <Select value={addForm.env} onValueChange={(v) => setAddForm((p) => ({ ...p, env: v }))}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+            <FormField label={t('catalog.field.environment')} htmlFor="db-env-uri">
+              <Select value={dbForm.env} onValueChange={(v) => setDbForm((p) => ({ ...p, env: v }))}>
+                <SelectTrigger id="db-env-uri"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {envs.map((e) => (
                     <SelectItem key={e.code} value={e.code}>
@@ -1065,16 +1375,17 @@ export function CatalogTab({
         ) : (
           <>
             <div className="grid grid-cols-2 gap-3">
-              <FormField label={t('catalog.field.engine')}>
+              <FormField label={t('catalog.field.engine')} htmlFor="db-engine">
                 <Select
-                  value={addForm.engine}
+                  value={dbForm.engine}
                   onValueChange={(v) =>
-                    setAddForm((p) => {
+                    setDbForm((p) => {
                       const prevDef = DEFAULT_ENGINE_PORTS[p.engine] ?? 0
                       const nextDef = DEFAULT_ENGINE_PORTS[v] ?? 0
                       const keepCustomPort = p.port && p.port !== prevDef && v !== 'sqlite'
                       return {
                         ...p,
+                        instanceChoice: '__auto__',
                         engine: v,
                         port: v === 'sqlite' ? 0 : keepCustomPort ? p.port : nextDef,
                         host: v === 'sqlite' && p.host === '127.0.0.1' ? '' : p.host,
@@ -1082,8 +1393,11 @@ export function CatalogTab({
                     })
                   }
                 >
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectTrigger id="db-engine"><SelectValue /></SelectTrigger>
                   <SelectContent>
+                    {dbForm.engine && !catalog.engines.some((e) => e.code === dbForm.engine) && (
+                      <SelectItem value={dbForm.engine}>{dbForm.engine}</SelectItem>
+                    )}
                     {catalog.engines.map((e) => (
                       <SelectItem key={e.code} value={e.code}>
                         {resolveDisplayItem(catalog.engines, e.code, locale).label}
@@ -1092,9 +1406,18 @@ export function CatalogTab({
                   </SelectContent>
                 </Select>
               </FormField>
-              <FormField label={t('catalog.field.environment')}>
-                <Select value={addForm.env} onValueChange={(v) => setAddForm((p) => ({ ...p, env: v }))}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+              <FormField label={t('catalog.field.environment')} htmlFor="db-env">
+                <Select
+                  value={dbForm.env}
+                  onValueChange={(v) =>
+                    setDbForm((p) => ({
+                      ...p,
+                      env: v,
+                      ...(editingTarget ? {} : { access_level: defaultAccessForEnv(v) }),
+                    }))
+                  }
+                >
+                  <SelectTrigger id="db-env"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {envs.map((e) => (
                       <SelectItem key={e.code} value={e.code}>
@@ -1105,59 +1428,121 @@ export function CatalogTab({
                 </Select>
               </FormField>
             </div>
-            {addForm.engine === 'sqlite' ? (
-              <FormField label={t('catalog.field.sqlitePath')}>
+
+            {dbForm.engine === 'sqlite' ? (
+              <FormField label={t('catalog.field.sqlitePath')} htmlFor="db-sqlite-path">
                 <Input
-                  value={addForm.host}
-                  onChange={(e) => setAddForm((p) => ({ ...p, host: e.target.value, port: 0 }))}
+                  id="db-sqlite-path"
+                  value={dbForm.host}
+                  onChange={(e) => setDbForm((p) => ({ ...p, instanceChoice: '__auto__', host: e.target.value, port: 0 }))}
                   placeholder="~/.config/app/data.db"
                 />
               </FormField>
             ) : (
               <>
                 <div className="grid grid-cols-[1fr_110px] gap-3">
-                  <FormField label={t('catalog.field.host')}>
-                    <Input value={addForm.host} onChange={(e) => setAddForm((p) => ({ ...p, host: e.target.value }))} />
+                  <FormField label={t('catalog.field.host')} htmlFor="db-host">
+                    <Input id="db-host" value={dbForm.host} onChange={(e) => setDbForm((p) => ({ ...p, instanceChoice: '__auto__', host: e.target.value }))} />
                   </FormField>
-                  <FormField label={t('catalog.field.port')}>
+                  <FormField label={t('catalog.field.port')} htmlFor="db-port">
                     <Input
+                      id="db-port"
                       type="number"
-                      value={addForm.port}
-                      onChange={(e) => setAddForm((p) => ({ ...p, port: Number(e.target.value) }))}
+                      value={dbForm.port}
+                      onChange={(e) => setDbForm((p) => ({ ...p, instanceChoice: '__auto__', port: Number(e.target.value) }))}
                     />
                   </FormField>
                 </div>
-                <FormField label={t('catalog.field.databaseName')}>
+                <FormField label={t('catalog.field.databaseName')} htmlFor="db-database">
                   <Input
-                    value={addForm.database}
-                    onChange={(e) => setAddForm((p) => ({ ...p, database: e.target.value }))}
+                    id="db-database"
+                    value={dbForm.database}
+                    onChange={(e) => setDbForm((p) => ({ ...p, database: e.target.value }))}
                     placeholder="orders"
                   />
                 </FormField>
-                {!addForm.existingCred && (
+
+                {dbForm.credMode === 'existing' ? (
                   <div className="grid grid-cols-2 gap-3">
-                    <FormField label={t('catalog.field.username')}>
-                      <Input value={addForm.user} onChange={(e) => setAddForm((p) => ({ ...p, user: e.target.value }))} />
+                    <FormField label={t('catalog.field.roCredential')} htmlFor="db-ro-cred">
+                      <Select
+                        value={dbForm.roCredId || '__none'}
+                        onValueChange={(v) => setDbForm((p) => ({ ...p, roCredId: v === '__none' ? '' : v }))}
+                      >
+                        <SelectTrigger id="db-ro-cred"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none">{t('common.none')}</SelectItem>
+                          {credentials.map((c) => (
+                            <SelectItem key={c.id} value={c.id}>{c.name} ({c.access_level})</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                     </FormField>
-                    <FormField label={t('catalog.addDb.password')}>
-                      <Input
-                        type="password"
-                        value={addForm.secret_value}
-                        onChange={(e) => setAddForm((p) => ({ ...p, secret_value: e.target.value }))}
-                        placeholder={t('catalog.addDb.passwordPh')}
-                      />
+                    <FormField label={t('catalog.field.rwCredential')} htmlFor="db-rw-cred">
+                      <Select
+                        value={dbForm.rwCredId || '__none'}
+                        onValueChange={(v) => setDbForm((p) => ({ ...p, rwCredId: v === '__none' ? '' : v }))}
+                      >
+                        <SelectTrigger id="db-rw-cred"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none">{t('common.none')}</SelectItem>
+                          {credentials.map((c) => (
+                            <SelectItem key={c.id} value={c.id}>{c.name} ({c.access_level})</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                     </FormField>
                   </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <FormField label={t('catalog.field.username')} htmlFor="db-username">
+                        <Input
+                          id="db-username"
+                          value={dbForm.user}
+                          onChange={(e) => setDbForm((p) => ({ ...p, user: e.target.value }))}
+                        />
+                      </FormField>
+                      <FormField label={t('catalog.addDb.password')} htmlFor="db-password">
+                        <PasswordInput
+                          id="db-password"
+                          value={dbForm.secret_value}
+                          disabled={isExternalPrimaryCred}
+                          onChange={(e) => setDbForm((p) => ({ ...p, secret_value: e.target.value }))}
+                          placeholder={passwordPlaceholder}
+                          showLabel={t('catalog.addDb.passwordShow')}
+                          hideLabel={t('catalog.addDb.passwordHide')}
+                        />
+                      </FormField>
+                    </div>
+                    {isExternalPrimaryCred && editingPrimaryCred && (
+                      <Notice tone="info">
+                        {t('catalog.addDb.externalCredHint', {
+                          kind: editingPrimaryCred.kind,
+                          source: editingPrimaryCred.env_var_name || editingPrimaryCred.exec_command || editingPrimaryCred.name,
+                        })}
+                      </Notice>
+                    )}
+                  </>
                 )}
               </>
             )}
           </>
         )}
 
-        <div className={addForm.systemChoice === '__new__' ? 'grid grid-cols-2 gap-3' : undefined}>
-          <FormField label={t('catalog.field.ownerSystem')}>
-            <Select value={addForm.systemChoice} onValueChange={(v) => setAddForm((p) => ({ ...p, systemChoice: v }))}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
+        <div className={dbForm.systemChoice === '__new__' ? 'grid grid-cols-2 gap-3' : undefined}>
+          <FormField label={t('catalog.field.ownerSystem')} htmlFor="db-owner-system">
+            <Select
+              value={dbForm.systemChoice}
+              onValueChange={(v) =>
+                setDbForm((p) => ({
+                  ...p,
+                  systemChoice: v,
+                  linkedSystemIds: p.linkedSystemIds.filter((id) => id !== v),
+                }))
+              }
+            >
+              <SelectTrigger id="db-owner-system"><SelectValue /></SelectTrigger>
               <SelectContent>
                 {systems.map((s) => (
                   <SelectItem key={s.id} value={s.id}>{s.name} ({s.slug})</SelectItem>
@@ -1166,93 +1551,218 @@ export function CatalogTab({
               </SelectContent>
             </Select>
           </FormField>
-          {addForm.systemChoice === '__new__' && (
-            <FormField label={t('catalog.addDb.systemSlug')}>
+          {dbForm.systemChoice === '__new__' && (
+            <FormField label={t('catalog.addDb.systemSlug')} htmlFor="db-new-system-slug">
               <Input
-                value={addForm.newSystemSlug}
-                onChange={(e) => setAddForm((p) => ({ ...p, newSystemSlug: e.target.value }))}
+                id="db-new-system-slug"
+                value={dbForm.newSystemSlug}
+                onChange={(e) => setDbForm((p) => ({ ...p, newSystemSlug: e.target.value }))}
                 placeholder="order-core"
               />
             </FormField>
           )}
         </div>
 
+        {editingTarget && editingInstanceUsageCount > 1 && isEditingConnectionModified && (
+          <Notice tone="info">
+            {t('catalog.addDb.sharedInstanceNotice', { count: editingInstanceUsageCount })}
+          </Notice>
+        )}
+        {editingTarget && editingCredUsageCount > 1 && isEditingCredModified && (
+          <Notice tone="info">
+            {t('catalog.addDb.sharedCredNotice', { count: editingCredUsageCount })}
+          </Notice>
+        )}
+
         <button
           type="button"
           className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-          onClick={() => setShowAddAdvanced((v) => !v)}
+          onClick={() => setShowDbAdvanced((v) => !v)}
         >
-          {showAddAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+          {showDbAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           {t('catalog.addDb.advanced')}
         </button>
 
-        {showAddAdvanced && (
+        {showDbAdvanced && (
           <div className="space-y-3 rounded-md border border-border p-3">
             <div className="grid grid-cols-2 gap-3">
-              <FormField label={t('catalog.field.alias')}>
+              <FormField label={t('catalog.field.alias')} htmlFor="db-alias">
                 <Input
-                  value={addForm.alias}
-                  onChange={(e) => setAddForm((p) => ({ ...p, alias: e.target.value }))}
+                  id="db-alias"
+                  value={dbForm.alias}
+                  onChange={(e) => setDbForm((p) => ({ ...p, alias: e.target.value }))}
                   placeholder="prod-orders"
                 />
               </FormField>
-              <FormField label={t('catalog.field.ref')}>
+              <FormField label={t('catalog.field.ref')} htmlFor="db-ref">
                 <Input
-                  value={addForm.ref}
-                  onChange={(e) => setAddForm((p) => ({ ...p, ref: e.target.value }))}
+                  id="db-ref"
+                  value={dbForm.ref}
+                  onChange={(e) => setDbForm((p) => ({ ...p, ref: e.target.value }))}
                   placeholder={t('catalog.addDb.refPh')}
                 />
               </FormField>
             </div>
+
+            {dbForm.engine !== 'sqlite' && (
+              <div className="grid grid-cols-2 gap-3">
+                <FormField label={t('catalog.field.networkProfile')} htmlFor="db-network">
+                  <Select
+                    value={dbForm.network || '__direct'}
+                    onValueChange={(v) => setDbForm((p) => ({ ...p, instanceChoice: '__auto__', network: v === '__direct' ? '' : v }))}
+                  >
+                    <SelectTrigger id="db-network"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__direct">{t('catalog.field.directDefault')}</SelectItem>
+                      {networks.map((n) => (
+                        <SelectItem key={n.id} value={n.id}>{n.name} ({n.mode})</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </FormField>
+                <FormField label={t('catalog.field.tlsMode')} htmlFor="db-tls-mode">
+                  <Select
+                    value={dbForm.tlsMode || '__default'}
+                    onValueChange={(v) => setDbForm((p) => ({ ...p, instanceChoice: '__auto__', tlsMode: v === '__default' ? '' : v }))}
+                  >
+                    <SelectTrigger id="db-tls-mode"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__default">{t('catalog.addDb.tlsDefault')}</SelectItem>
+                      <SelectItem value="prefer">prefer</SelectItem>
+                      <SelectItem value="disable">disable</SelectItem>
+                      <SelectItem value="require">require</SelectItem>
+                      <SelectItem value="verify-ca">verify-ca</SelectItem>
+                      <SelectItem value="verify-full">verify-full</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </FormField>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3">
-              <FormField label={t('catalog.field.networkProfile')}>
+              {dbForm.engine !== 'sqlite' && dbForm.credMode === 'inline' && (
+                <FormField label={t('catalog.field.accessLevel')} htmlFor="db-access-level">
+                  <Select
+                    value={dbForm.access_level}
+                    onValueChange={(v) => setDbForm((p) => ({ ...p, access_level: v as 'read_only' | 'read_write' }))}
+                  >
+                    <SelectTrigger id="db-access-level"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="read_only">read_only</SelectItem>
+                      <SelectItem value="read_write">read_write</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </FormField>
+              )}
+              <FormField label={t('catalog.field.status')} htmlFor="db-status">
                 <Select
-                  value={addForm.network || '__direct'}
-                  onValueChange={(v) => setAddForm((p) => ({ ...p, network: v === '__direct' ? '' : v }))}
+                  value={dbForm.status}
+                  onValueChange={(v) => setDbForm((p) => ({ ...p, status: v as TargetRecord['status'] }))}
                 >
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectTrigger id="db-status"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__direct">{t('catalog.field.directDefault')}</SelectItem>
-                    {networks.map((n) => (
-                      <SelectItem key={n.id} value={n.id}>{n.name} ({n.mode})</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </FormField>
-              <FormField label={t('catalog.field.accessLevel')}>
-                <Select
-                  value={addForm.access_level}
-                  onValueChange={(v) => setAddForm((p) => ({ ...p, access_level: v as 'read_only' | 'read_write' }))}
-                >
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="read_only">read_only</SelectItem>
-                    <SelectItem value="read_write">read_write</SelectItem>
+                    <SelectItem value="active">{t('catalog.status.active')}</SelectItem>
+                    <SelectItem value="maintenance">{t('catalog.status.maintenance')}</SelectItem>
+                    <SelectItem value="disabled">{t('catalog.status.disabled')}</SelectItem>
                   </SelectContent>
                 </Select>
               </FormField>
             </div>
-            {credentials.length > 0 && (
-              <FormField label={t('catalog.addDb.reuseCred')}>
+
+            {dbForm.engine !== 'sqlite' && credentials.length > 0 && (
+              <FormField label={t('catalog.addDb.credBindingMode')} htmlFor="db-cred-mode">
                 <Select
-                  value={addForm.existingCred || '__auto'}
-                  onValueChange={(v) => setAddForm((p) => ({ ...p, existingCred: v === '__auto' ? '' : v }))}
+                  value={dbForm.credMode}
+                  onValueChange={(v) => setDbForm((p) => ({ ...p, credMode: v as 'inline' | 'existing' }))}
                 >
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectTrigger id="db-cred-mode"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="__auto">{t('catalog.addDb.autoCred')}</SelectItem>
-                    {credentials.map((c) => (
-                      <SelectItem key={c.id} value={c.id}>{c.name} ({c.access_level})</SelectItem>
+                    <SelectItem value="inline">{t('catalog.addDb.credSourceAuto')}</SelectItem>
+                    <SelectItem value="existing">{t('catalog.addDb.credSourceExisting')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </FormField>
+            )}
+
+            {instances.length > 0 && dbMode === 'fields' && (
+              <FormField label={t('catalog.addDb.instanceReuse')} htmlFor="db-instance">
+                <Select
+                  value={dbForm.instanceChoice}
+                  onValueChange={(v) => {
+                    if (v === '__auto__') {
+                      setDbForm((p) => ({ ...p, instanceChoice: '__auto__' }))
+                      return
+                    }
+                    const picked = instances.find((item) => item.id === v)
+                    if (!picked) return
+                    setDbForm((p) => ({
+                      ...p,
+                      instanceChoice: picked.id,
+                      engine: picked.engine,
+                      host: picked.host,
+                      port: picked.engine === 'sqlite' ? 0 : picked.port,
+                      network: picked.network_profile_id ?? '',
+                      tlsMode: picked.tls_mode ?? '',
+                    }))
+                  }}
+                >
+                  <SelectTrigger id="db-instance"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__auto__">{t('catalog.addDb.instanceAuto')}</SelectItem>
+                    {instances.map((i) => (
+                      <SelectItem key={i.id} value={i.id}>
+                        {i.name} ({i.engine})
+                      </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
               </FormField>
             )}
+
+            {systems.some((s) => s.id !== dbForm.systemChoice) && (
+              <FormField label={t('catalog.field.linkedSystems')}>
+                <div className="flex flex-wrap gap-1.5">
+                  {systems
+                    .filter((s) => s.id !== dbForm.systemChoice)
+                    .map((s) => {
+                      const active = dbForm.linkedSystemIds.includes(s.id)
+                      return (
+                        <Button
+                          key={s.id}
+                          type="button"
+                          size="sm"
+                          variant={active ? 'default' : 'outline'}
+                          className="h-7 px-2 font-mono text-xs"
+                          onClick={() =>
+                            setDbForm((p) => {
+                              const next = p.linkedSystemIds.includes(s.id)
+                                ? p.linkedSystemIds.filter((id) => id !== s.id)
+                                : [...p.linkedSystemIds, s.id]
+                              return { ...p, linkedSystemIds: next }
+                            })
+                          }
+                        >
+                          {s.slug}
+                        </Button>
+                      )
+                    })}
+                </div>
+              </FormField>
+            )}
+
+            <FormField label={t('catalog.field.description')} htmlFor="db-description">
+              <Input
+                id="db-description"
+                value={dbForm.description}
+                onChange={(e) => setDbForm((p) => ({ ...p, description: e.target.value }))}
+              />
+            </FormField>
+
             <label className="flex items-center justify-between text-sm">
               <span>{t('catalog.addDb.testOnSave')}</span>
               <Switch
-                checked={addForm.testOnSave}
-                onCheckedChange={(c) => setAddForm((p) => ({ ...p, testOnSave: c }))}
+                checked={dbForm.testOnSave}
+                onCheckedChange={(c) => setDbForm((p) => ({ ...p, testOnSave: c }))}
               />
             </label>
           </div>
@@ -1425,137 +1935,6 @@ export function CatalogTab({
       </FormDialog>
 
       <FormDialog
-        open={dialog === 'targets'}
-        onOpenChange={(o) => !o && setDialog(null)}
-        title={targetForm.id ? t('catalog.dialog.editTarget') : t('catalog.dialog.newTarget')}
-        submitLabel={t('common.save')}
-        cancelLabel={t('common.cancel')}
-        error={formError}
-        pending={saving}
-        onSubmit={handleSave}
-      >
-        <div className="grid grid-cols-2 gap-3">
-          <FormField label={t('catalog.field.ref')}>
-            <Input value={targetForm.ref ?? ''} onChange={(e) => setTargetForm((p) => ({ ...p, ref: e.target.value }))} placeholder="order-core/prod/orders" />
-          </FormField>
-          <FormField label={t('catalog.field.alias')}>
-            <Input value={targetForm.alias ?? ''} onChange={(e) => setTargetForm((p) => ({ ...p, alias: e.target.value }))} placeholder="prod-orders" />
-          </FormField>
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <FormField label={t('catalog.field.ownerSystem')}>
-            <Select
-              value={targetForm.owner_system_id ?? ''}
-              onValueChange={(v) =>
-                setTargetForm((p) => ({
-                  ...p,
-                  owner_system_id: v,
-                  linked_system_ids: (p.linked_system_ids ?? []).filter((id) => id !== v),
-                }))
-              }
-            >
-              <SelectTrigger><SelectValue placeholder={t('catalog.field.selectSystem')} /></SelectTrigger>
-              <SelectContent>
-                {systems.map((s) => (
-                  <SelectItem key={s.id} value={s.id}>{s.name} ({s.slug})</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FormField>
-          <FormField label={t('catalog.field.environment')}>
-            <Select value={targetForm.environment_code ?? 'dev'} onValueChange={(v) => setTargetForm((p) => ({ ...p, environment_code: v }))}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {envs.map((e) => (
-                  <SelectItem key={e.code} value={e.code}>
-                    {resolveDisplayItem(catalog.environments, e.code, locale).label} ({e.safety_tier})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FormField>
-        </div>
-        {systems.some((s) => s.id !== targetForm.owner_system_id) && (
-          <FormField label={t('catalog.field.linkedSystems')}>
-            <div className="flex flex-wrap gap-1.5">
-              {systems
-                .filter((s) => s.id !== targetForm.owner_system_id)
-                .map((s) => {
-                  const active = (targetForm.linked_system_ids ?? []).includes(s.id)
-                  return (
-                    <Button
-                      key={s.id}
-                      type="button"
-                      size="sm"
-                      variant={active ? 'default' : 'outline'}
-                      className="h-7 px-2 font-mono text-xs"
-                      onClick={() =>
-                        setTargetForm((p) => {
-                          const cur = p.linked_system_ids ?? []
-                          const next = cur.includes(s.id) ? cur.filter((id) => id !== s.id) : [...cur, s.id]
-                          return { ...p, linked_system_ids: next }
-                        })
-                      }
-                    >
-                      {s.slug}
-                    </Button>
-                  )
-                })}
-            </div>
-          </FormField>
-        )}
-        <div className="grid grid-cols-2 gap-3">
-          <FormField label={t('catalog.field.instance')}>
-            <Select value={targetForm.instance_id ?? ''} onValueChange={(v) => setTargetForm((p) => ({ ...p, instance_id: v }))}>
-              <SelectTrigger><SelectValue placeholder={t('catalog.field.selectInstance')} /></SelectTrigger>
-              <SelectContent>
-                {instances.map((i) => (
-                  <SelectItem key={i.id} value={i.id}>{i.name} ({i.engine})</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FormField>
-          <FormField label={t('catalog.field.databaseName')}>
-            <Input value={targetForm.database_name ?? ''} onChange={(e) => setTargetForm((p) => ({ ...p, database_name: e.target.value }))} />
-          </FormField>
-        </div>
-        <div className="grid grid-cols-2 gap-3">
-          <FormField label={t('catalog.field.roCredential')}>
-            <Select value={targetForm.ro_credential_id || '__none'} onValueChange={(v) => setTargetForm((p) => ({ ...p, ro_credential_id: v === '__none' ? '' : v }))}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__none">{t('common.none')}</SelectItem>
-                {credentials.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>{c.name} ({c.access_level})</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FormField>
-          <FormField label={t('catalog.field.rwCredential')}>
-            <Select value={targetForm.rw_credential_id || '__none'} onValueChange={(v) => setTargetForm((p) => ({ ...p, rw_credential_id: v === '__none' ? '' : v }))}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__none">{t('common.none')}</SelectItem>
-                {credentials.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>{c.name} ({c.access_level})</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FormField>
-        </div>
-        <FormField label={t('catalog.field.status')}>
-          <Select value={targetForm.status ?? 'active'} onValueChange={(v) => setTargetForm((p) => ({ ...p, status: v as TargetRecord['status'] }))}>
-            <SelectTrigger><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="active">{t('catalog.status.active')}</SelectItem>
-              <SelectItem value="maintenance">{t('catalog.status.maintenance')}</SelectItem>
-              <SelectItem value="disabled">{t('catalog.status.disabled')}</SelectItem>
-            </SelectContent>
-          </Select>
-        </FormField>
-      </FormDialog>
-
-      <FormDialog
         open={dialog === 'networks'}
         onOpenChange={(o) => !o && setDialog(null)}
         title={netForm.id ? t('catalog.dialog.editNetwork') : t('catalog.dialog.newNetwork')}
@@ -1667,8 +2046,7 @@ export function CatalogTab({
                 }
               />
             ) : (
-              <Input
-                type="password"
+              <PasswordInput
                 autoFocus={Boolean(credForm.id && !credForm.has_secret)}
                 value={credForm.secret_value ?? ''}
                 onChange={(e) => setCredForm((p) => ({ ...p, secret_value: e.target.value }))}
@@ -1677,6 +2055,8 @@ export function CatalogTab({
                     ? t('catalog.field.secretKeep')
                     : t('catalog.field.secretPwdPlaceholder')
                 }
+                showLabel={t('catalog.addDb.passwordShow')}
+                hideLabel={t('catalog.addDb.passwordHide')}
               />
             )}
           </div>
@@ -1836,24 +2216,7 @@ export function CatalogTab({
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => {
-                          const inst = discoverSheet.instance
-                          const defSys = systemFilter !== ALL_SYSTEMS ? systemFilter : (systems[0]?.id ?? '')
-                          const sysSlug = systems.find((s) => s.id === defSys)?.slug ?? 'system'
-                          setTargetForm({
-                            id: '',
-                            ref: `${sysSlug}/dev/${dbName.replace(/[^A-Za-z0-9_-]/g, '_')}`,
-                            alias: '',
-                            owner_system_id: defSys,
-                            environment_code: envs[0]?.code ?? 'dev',
-                            instance_id: inst.id,
-                            database_name: dbName,
-                            ro_credential_id: discoverSheet.credentialId || '',
-                            status: 'active',
-                          })
-                          setDiscoverSheet(null)
-                          setDialog('targets')
-                        }}
+                        onClick={() => openAttachDiscovered(discoverSheet.instance, dbName, discoverSheet.credentialId)}
                       >
                         {t('catalog.attach')}
                       </Button>

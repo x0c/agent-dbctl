@@ -139,6 +139,7 @@ export interface DBAddRequest {
   alias?: string
   system?: string
   system_name?: string
+  linked_system_ids?: string[]
   env?: string
   instance?: string
   network?: string
@@ -153,6 +154,33 @@ export interface DBAddRequest {
   secret_provided?: boolean
   status?: 'active' | 'maintenance' | 'disabled'
   description?: string
+  test?: boolean
+}
+
+export interface DBUpdateRequest {
+  ref?: string
+  alias: string
+  description: string
+  status?: 'active' | 'maintenance' | 'disabled'
+  system?: string
+  system_name?: string
+  linked_system_ids?: string[]
+  env?: string
+  database: string
+  instance_id?: string
+  engine?: string
+  host?: string
+  port?: number
+  network: string
+  tls_mode?: string
+  connection_edited?: boolean
+  credential_mode?: 'inline' | 'existing'
+  user?: string
+  access_level?: 'read_only' | 'read_write'
+  secret_value?: string
+  secret_provided?: boolean
+  ro_cred: string
+  rw_cred: string
   test?: boolean
 }
 
@@ -823,6 +851,8 @@ export const api = {
   listTargets: () => request<{ items: TargetDetail[] }>('/api/v1/targets'),
   addDatabase: (req: DBAddRequest) =>
     request<DBAddResponse>('/api/v1/db/add', { method: 'POST', body: JSON.stringify(req) }),
+  updateDatabase: (id: string, req: DBUpdateRequest) =>
+    request<DBAddResponse>(`/api/v1/targets/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(req) }),
   saveTarget: (t: Partial<TargetRecord>) =>
     request<TargetRecord>('/api/v1/targets', { method: 'POST', body: JSON.stringify(t) }),
   deleteTarget: (id: string) =>
