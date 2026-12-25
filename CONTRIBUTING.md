@@ -13,6 +13,7 @@ Thank you for contributing!
 ```sh
 python3 scripts/check-public.py
 cd web && npm ci && npm run typecheck && npm run build && cd ..
+make build && cd web && npm run test:e2e && cd ..
 go test -race -count=1 ./...
 python3 -m unittest discover -s scripts/tests -v
 go test -run=^$ -bench=. -benchmem ./internal/classify ./internal/policy ./internal/audit ./internal/driver ./internal/driver/builtin ./internal/store ./internal/daemon ./internal/skillinstall
