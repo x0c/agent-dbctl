@@ -226,7 +226,7 @@ func classifyMongoDoc(engine string, doc map[string]any) types.Classification {
 		out.IsReadOnly = true
 		out.Summary = "MongoDB explain (queryPlanner)"
 
-	case hasKey("ping"), hasKey("buildInfo"), hasKey("listCollections"), hasKey("listDatabases"), hasKey("distinct"):
+	case hasKey("ping"), hasKey("buildInfo"), hasKey("listCollections"), hasKey("listDatabases"), hasKey("listIndexes"), hasKey("collStats"), hasKey("dbStats"), hasKey("distinct"):
 		if len(scannedFlags) > 0 {
 			out.RiskLevel = types.RiskHighCostRead
 			out.RiskFlags = scannedFlags

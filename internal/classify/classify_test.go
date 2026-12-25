@@ -104,6 +104,9 @@ func TestClassifyMongo(t *testing.T) {
 		wantFlag string
 	}{
 		{"safe_find_json", `{"find":"orders","filter":{"id":1},"limit":10}`, types.RiskSafeRead, true, ""},
+		{"list_indexes_json", `{"listIndexes":"orders"}`, types.RiskSafeRead, true, ""},
+		{"coll_stats_json", `{"collStats":"orders"}`, types.RiskSafeRead, true, ""},
+		{"db_stats_json", `{"dbStats":1}`, types.RiskSafeRead, true, ""},
 		{"find_no_limit_json", `{"find":"orders","filter":{"status":"paid"}}`, types.RiskHighCostRead, true, "missing_limit"},
 		{"empty_filter_json", `{"find":"orders","filter":{}}`, types.RiskHighCostRead, true, "empty_filter_no_limit"},
 		{"agg_no_limit", `{"aggregate":"orders","pipeline":[{"$match":{"a":1}}]}`, types.RiskHighCostRead, true, "aggregate_missing_limit"},

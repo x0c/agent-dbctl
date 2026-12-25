@@ -585,7 +585,7 @@ func (c *mongoConn) Execute(ctx context.Context, raw string, opts driver.ExecOpt
 		return nil, err
 	}
 
-	if cur, ok := out["cursor"].(bson.M); ok {
+	if cur, ok := asBSONMap(out["cursor"]); ok {
 		return c.collectMongoCursor(ctx, cur, opts, start)
 	}
 
@@ -597,7 +597,7 @@ func (c *mongoConn) collectMongoCursor(ctx context.Context, firstCursor bson.M, 
 	buf := driver.RowBuffer{MaxRows: opts.MaxRows, MaxBytes: opts.MaxBytes}
 	var outDocs []any
 
-	appendBatch := func(batch bson.A) {
+	appendBatch := func(batch []any) {
 		for _, item := range batch {
 			norm := normalizeBSON(item)
 			if buf.TryAcceptRow(norm) {
@@ -608,7 +608,7 @@ func (c *mongoConn) collectMongoCursor(ctx context.Context, firstCursor bson.M, 
 		}
 	}
 
-	if fb, ok := firstCursor["firstBatch"].(bson.A); ok {
+	if fb, ok := asBSONSlice(firstCursor["firstBatch"]); ok {
 		appendBatch(fb)
 	}
 
@@ -625,15 +625,15 @@ func (c *mongoConn) collectMongoCursor(ctx context.Context, firstCursor bson.M, 
 			getMoreCmd = append(getMoreCmd, bson.E{Key: "batchSize", Value: opts.MaxRows - buf.FetchedRows + 1})
 		}
 		var gmOut bson.M
-		if err := c.client.Database(c.dbName).RunCommand(ctx, getMoreCmd).Decode(&gmOut); err != nil {
+		if err := c.runGetMoreCommand(ctx, getMoreCmd, &gmOut); err != nil {
 			c.killMongoCursor(cursorID, coll)
 			return nil, err
 		}
-		cur, ok := gmOut["cursor"].(bson.M)
+		cur, ok := asBSONMap(gmOut["cursor"])
 		if !ok {
 			break
 		}
-		if nb, ok := cur["nextBatch"].(bson.A); ok {
+		if nb, ok := asBSONSlice(cur["nextBatch"]); ok {
 			appendBatch(nb)
 		}
 		cursorID, _ = asInt64(cur["id"])
@@ -653,6 +653,23 @@ func (c *mongoConn) collectMongoCursor(ctx context.Context, firstCursor bson.M, 
 		CutoffReason:  buf.CutoffReason,
 		LatencyMs:     time.Since(start).Milliseconds(),
 	}, nil
+}
+
+
+// runGetMoreCommand executes a manual getMore RunCommand without a context deadline
+// so mongo-driver/v2 CSOT does not inject maxTimeMS (which MongoDB rejects on
+// non-awaitData cursors), while still canceling promptly when ctx is done.
+func (c *mongoConn) runGetMoreCommand(ctx context.Context, cmd bson.D, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	gmCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	return c.client.Database(c.dbName).RunCommand(gmCtx, cmd).Decode(out)
 }
 
 func (c *mongoConn) killMongoCursor(cursorID int64, coll string) {
@@ -763,7 +780,13 @@ func (c *mongoConn) ListTables(ctx context.Context, opts driver.SchemaListOpts) 
 		TotalCount:    total,
 		ReturnedCount: len(items),
 		Truncated:     truncated,
-		Notes:         []string{`MongoDB exec uses JSON RunCommand syntax (e.g. {"find": "collection", "filter": {}, "limit": 20}).`},
+		Notes: func() []string {
+			notes := []string{`MongoDB exec uses JSON RunCommand syntax (e.g. {"find": "collection", "filter": {}, "limit": 20}).`}
+			if truncated {
+				notes = append(notes, fmt.Sprintf("Showing %d of %d collections; pass --search <substring> or --limit <1..500> to filter or expand.", len(items), total))
+			}
+			return notes
+		}(),
 	}, nil
 }
 
@@ -783,28 +806,12 @@ func (c *mongoConn) DescribeTable(ctx context.Context, name string) (*types.Tabl
 	var idxs []types.SchemaIndex
 	var idxOut bson.M
 	if err := c.client.Database(c.dbName).RunCommand(ctx, bson.D{{Key: "listIndexes", Value: coll}}).Decode(&idxOut); err == nil {
-		if cur, ok := idxOut["cursor"].(bson.M); ok {
-			if fb, ok := cur["firstBatch"].(bson.A); ok {
+		if cur, ok := asBSONMap(idxOut["cursor"]); ok {
+			if fb, ok := asBSONSlice(cur["firstBatch"]); ok {
 				for _, rawIdx := range fb {
-					norm, ok := normalizeBSON(rawIdx).(map[string]any)
-					if !ok {
-						continue
+					if idx, ok := parseMongoIndexSummary(rawIdx); ok {
+						idxs = append(idxs, idx)
 					}
-					idxName := fmt.Sprint(norm["name"])
-					uniq, _ := norm["unique"].(bool)
-					var cols []string
-					if keyMap, ok := norm["key"].(map[string]any); ok {
-						for k := range keyMap {
-							cols = append(cols, k)
-						}
-						sort.Strings(cols)
-					}
-					idxs = append(idxs, types.SchemaIndex{
-						Name:    idxName,
-						Columns: cols,
-						Unique:  uniq || idxName == "_id_",
-						Primary: idxName == "_id_",
-					})
 				}
 			}
 		}
@@ -816,8 +823,8 @@ func (c *mongoConn) DescribeTable(ctx context.Context, name string) (*types.Tabl
 		{Key: "find", Value: coll},
 		{Key: "limit", Value: 5},
 	}).Decode(&findOut); err == nil {
-		if cur, ok := findOut["cursor"].(bson.M); ok {
-			if fb, ok := cur["firstBatch"].(bson.A); ok {
+		if cur, ok := asBSONMap(findOut["cursor"]); ok {
+			if fb, ok := asBSONSlice(cur["firstBatch"]); ok {
 				for _, d := range fb {
 					sampleDocs = append(sampleDocs, normalizeBSON(d))
 				}
@@ -897,4 +904,72 @@ func docsToExecResult(docs []any, opts driver.ExecOpts, start time.Time) (*types
 		CutoffReason:  buf.CutoffReason,
 		LatencyMs:     time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// asBSONMap converts a decoded BSON document (bson.D in mongo-driver/v2, bson.M, or map[string]any)
+// into a bson.M so nested cursor and metadata documents can be accessed uniformly.
+func asBSONMap(v any) (bson.M, bool) {
+	switch m := v.(type) {
+	case bson.M:
+		return m, true
+	case bson.D:
+		out := make(bson.M, len(m))
+		for _, e := range m {
+			out[e.Key] = e.Value
+		}
+		return out, true
+	case map[string]any:
+		return bson.M(m), true
+	default:
+		return nil, false
+	}
+}
+
+// asBSONSlice converts a decoded BSON array (bson.A or []any) into []any.
+func asBSONSlice(v any) ([]any, bool) {
+	switch s := v.(type) {
+	case bson.A:
+		return []any(s), true
+	case []any:
+		return s, true
+	default:
+		return nil, false
+	}
+}
+
+// parseMongoIndexSummary extracts a SchemaIndex from a listIndexes entry, preserving
+// compound index key order when the raw BSON key specification is a bson.D.
+func parseMongoIndexSummary(rawIdx any) (types.SchemaIndex, bool) {
+	idxMap, ok := asBSONMap(rawIdx)
+	if !ok {
+		return types.SchemaIndex{}, false
+	}
+	idxName, _ := idxMap["name"].(string)
+	if idxName == "" && idxMap["name"] != nil {
+		idxName = fmt.Sprint(idxMap["name"])
+	}
+	uniq, _ := idxMap["unique"].(bool)
+	var cols []string
+	switch keySpec := idxMap["key"].(type) {
+	case bson.D:
+		for _, e := range keySpec {
+			cols = append(cols, e.Key)
+		}
+	case bson.M:
+		for k := range keySpec {
+			cols = append(cols, k)
+		}
+		sort.Strings(cols)
+	case map[string]any:
+		for k := range keySpec {
+			cols = append(cols, k)
+		}
+		sort.Strings(cols)
+	}
+	return types.SchemaIndex{
+		Name:    idxName,
+		Columns: cols,
+		Unique:  uniq || idxName == "_id_",
+		Primary: idxName == "_id_",
+	}, true
 }

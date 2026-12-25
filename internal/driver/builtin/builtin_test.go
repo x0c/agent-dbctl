@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -891,5 +892,59 @@ func TestPGSmallTableVsLargeAndSelectiveSeqScan(t *testing.T) {
 	parsePGTextPlan([]string{"Seq Scan on pg_class  (cost=0.00..350.00 rows=2000 width=64)"}, txtCatalog)
 	if txtCatalog.FullScan {
 		t.Fatalf("expected pg_class text Seq Scan to be catalog-exempt, got %+v", txtCatalog)
+	}
+}
+
+func TestMongoV2NestedBSONDCursorAndIndexParsing(t *testing.T) {
+	// In go.mongodb.org/mongo-driver/v2, decoding RunCommand into bson.M decodes nested
+	// documents as bson.D rather than bson.M. Verify cursor extraction, batch unwrapping,
+	// and RowBuffer truncation work identically for bson.D-nested responses.
+	rawResp := bson.M{
+		"ok": 1.0,
+		"cursor": bson.D{
+			{Key: "id", Value: int64(0)},
+			{Key: "ns", Value: "shop.orders"},
+			{Key: "firstBatch", Value: bson.A{
+				bson.D{{Key: "_id", Value: int32(1)}, {Key: "status", Value: "paid"}},
+				bson.D{{Key: "_id", Value: int32(2)}, {Key: "status", Value: "open"}},
+				bson.D{{Key: "_id", Value: int32(3)}, {Key: "status", Value: "closed"}},
+			}},
+		},
+	}
+
+	cur, ok := asBSONMap(rawResp["cursor"])
+	if !ok {
+		t.Fatalf("asBSONMap failed to extract bson.D cursor")
+	}
+	mc := &mongoConn{dbName: "shop"}
+	res, err := mc.collectMongoCursor(context.Background(), cur, driver.ExecOpts{MaxRows: 2, MaxBytes: 64 * 1024}, time.Now())
+	if err != nil {
+		t.Fatalf("collectMongoCursor: %v", err)
+	}
+	if res.ReturnedRows != 2 || len(res.Documents) != 2 || !res.Truncated {
+		t.Fatalf("expected 2 returned rows with Truncated=true, got returned=%d len=%d truncated=%v", res.ReturnedRows, len(res.Documents), res.Truncated)
+	}
+	first, ok := res.Documents[0].(map[string]any)
+	if !ok || first["status"] != "paid" {
+		t.Fatalf("unexpected first unwrapped doc: %#v", res.Documents[0])
+	}
+
+	// Verify compound index key order is preserved from bson.D in listIndexes output.
+	rawIdx := bson.D{
+		{Key: "v", Value: int32(2)},
+		{Key: "key", Value: bson.D{{Key: "tenant_id", Value: int32(1)}, {Key: "created_at", Value: int32(-1)}, {Key: "user_id", Value: int32(1)}}},
+		{Key: "name", Value: "idx_tenant_created_user"},
+		{Key: "unique", Value: true},
+	}
+	idx, ok := parseMongoIndexSummary(rawIdx)
+	if !ok {
+		t.Fatalf("parseMongoIndexSummary failed for bson.D index")
+	}
+	if idx.Name != "idx_tenant_created_user" || !idx.Unique || idx.Primary {
+		t.Fatalf("unexpected index metadata: %+v", idx)
+	}
+	wantCols := []string{"tenant_id", "created_at", "user_id"}
+	if len(idx.Columns) != len(wantCols) || idx.Columns[0] != wantCols[0] || idx.Columns[1] != wantCols[1] || idx.Columns[2] != wantCols[2] {
+		t.Fatalf("expected preserved compound key order %v, got %v", wantCols, idx.Columns)
 	}
 }
