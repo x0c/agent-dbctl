@@ -1,3 +1,4 @@
+import type { DataTablePaginationLabels } from '@x0c/ui'
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 
 export type Locale = 'en' | 'zh'
@@ -96,6 +97,15 @@ const EN_MESSAGES = {
   'common.saveFailed': 'Save failed',
   'common.deleteFailed': 'Delete failed',
   'common.all': 'All',
+  'common.close': 'Close',
+  'table.emptyResults': '0 results',
+  'table.showing': 'Showing {start}–{end} of {total}',
+  'table.rowsPerPage': 'Rows',
+  'table.pageOf': 'Page {page} of {pageCount}',
+  'table.firstPage': 'First page',
+  'table.previousPage': 'Previous page',
+  'table.nextPage': 'Next page',
+  'table.lastPage': 'Last page',
   'common.langToggle': '中文',
   'common.langToggleTitle': 'Switch to Chinese (中文)',
   'command.trigger': 'Search',
@@ -665,6 +675,15 @@ const ZH_MESSAGES: Record<TranslationKey, string> = {
   'common.saveFailed': '保存失败',
   'common.deleteFailed': '删除失败',
   'common.all': '全部',
+  'common.close': '关闭',
+  'table.emptyResults': '暂无记录',
+  'table.showing': '第 {start}–{end} 条，共 {total} 条',
+  'table.rowsPerPage': '每页',
+  'table.pageOf': '第 {page} / {pageCount} 页',
+  'table.firstPage': '第一页',
+  'table.previousPage': '上一页',
+  'table.nextPage': '下一页',
+  'table.lastPage': '最后一页',
   'common.langToggle': 'EN',
   'common.langToggleTitle': 'Switch to English',
   'command.trigger': '搜索',
@@ -1202,4 +1221,21 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
 export function useI18n(): I18nContextValue {
   return useContext(I18nContext)
+}
+
+export function useTablePaginationLabels(): DataTablePaginationLabels {
+  const { t } = useI18n()
+  return useMemo(
+    () => ({
+      emptyResults: t('table.emptyResults'),
+      showing: (start, end, total) => t('table.showing', { start, end, total }),
+      rowsPerPage: t('table.rowsPerPage'),
+      pageOf: (page, pageCount) => t('table.pageOf', { page, pageCount }),
+      firstPage: t('table.firstPage'),
+      previousPage: t('table.previousPage'),
+      nextPage: t('table.nextPage'),
+      lastPage: t('table.lastPage'),
+    }),
+    [t],
+  )
 }

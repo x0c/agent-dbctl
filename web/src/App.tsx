@@ -248,11 +248,13 @@ export function App() {
     }
     return (
       <div className="min-h-svh bg-background text-foreground flex items-center justify-center px-4">
-        <Panel className="w-full max-w-md space-y-4 p-6">
+        <Panel flush className="mb-0 w-full max-w-md">
+          <div className="space-y-4 p-6">
           <Notice tone="error">{bootstrapError}</Notice>
           <Button type="button" onClick={() => { setBootstrapError(null); void refreshBootstrap() }}>
             {t('common.retry')}
           </Button>
+          </div>
         </Panel>
       </div>
     )
@@ -393,11 +395,13 @@ export function App() {
         <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
           {!bootstrap ? (
             bootstrapError ? (
-              <Panel className="max-w-lg space-y-3 p-5">
+              <Panel flush className="max-w-lg">
+                <div className="space-y-3 p-5">
                 <Notice tone="error">{bootstrapError}</Notice>
                 <Button type="button" size="sm" onClick={() => { setBootstrapError(null); void refreshBootstrap() }}>
                   {t('common.retry')}
                 </Button>
+                </div>
               </Panel>
             ) : (
               <div className="space-y-3" aria-busy="true">
@@ -551,11 +555,13 @@ export function App() {
       >
         {!bootstrap ? (
           bootstrapError ? (
-            <Panel className="max-w-lg space-y-3 p-5">
+            <Panel flush className="max-w-lg">
+              <div className="space-y-3 p-5">
               <Notice tone="error">{bootstrapError}</Notice>
               <Button type="button" size="sm" onClick={() => { setBootstrapError(null); void refreshBootstrap() }}>
                 {t('common.retry')}
               </Button>
+              </div>
             </Panel>
           ) : (
             <div className="space-y-3" aria-busy="true">

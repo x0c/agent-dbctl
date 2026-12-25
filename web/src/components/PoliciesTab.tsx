@@ -35,7 +35,7 @@ import {
   type TargetDetail,
 } from '../api'
 import { resolveDisplayItem } from '../lib/catalog'
-import { useI18n } from '../lib/i18n'
+import { useI18n, useTablePaginationLabels } from '../lib/i18n'
 import { MetaBadge } from './MetaBadge'
 import { RiskPatternsPanel } from './RiskPatternsPanel'
 
@@ -53,6 +53,7 @@ export function PoliciesTab({
   onSavedGlobal: (cfg: GlobalSecurityConfig) => void
 }) {
   const { locale, t } = useI18n()
+  const paginationLabels = useTablePaginationLabels()
   const [globalCfg, setGlobalCfg] = useState<GlobalSecurityConfig | null>(null)
   const [policies, setPolicies] = useState<PolicyRuleSet[]>([])
   const [envs, setEnvs] = useState<EnvironmentRecord[]>([])
@@ -160,12 +161,28 @@ export function PoliciesTab({
   }
 
   const envColumns: ColumnDef<EnvironmentRecord, unknown>[] = [
-    { accessorKey: 'code', header: t('catalog.col.code'), cell: ({ row }) => <MetaBadge items={catalog.environments} code={row.original.code} /> },
-    { accessorKey: 'safety_tier', header: t('catalog.col.safetyTier'), cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.safety_tier}</Badge> },
-    { accessorKey: 'sort_order', header: t('catalog.col.order') },
+    {
+      accessorKey: 'code',
+      header: t('catalog.col.code'),
+      meta: { className: 'w-auto' },
+      cell: ({ row }) => <MetaBadge items={catalog.environments} code={row.original.code} />,
+    },
+    {
+      accessorKey: 'safety_tier',
+      header: t('catalog.col.safetyTier'),
+      meta: { className: 'w-[140px]' },
+      cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.safety_tier}</Badge>,
+    },
+    {
+      accessorKey: 'sort_order',
+      header: t('catalog.col.order'),
+      meta: { className: 'w-[96px]' },
+      cell: ({ row }) => <span className="font-mono text-xs tabular">{row.original.sort_order}</span>,
+    },
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[152px]' },
       cell: ({ row }) => (
         <div className="flex justify-end gap-1.5">
           <Button
@@ -204,22 +221,28 @@ export function PoliciesTab({
     {
       accessorKey: 'name',
       header: t('policies.col.name'),
-      cell: ({ row }) => <span className="font-mono text-xs font-semibold">{row.original.name}</span>,
+      meta: { className: 'w-[180px]' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs font-semibold" title={row.original.name}>{row.original.name}</span>,
     },
     {
       id: 'scope',
       header: t('policies.col.scope'),
-      cell: ({ row }) => (
-        <Badge variant="outline" className="font-mono text-[11px]">
-          {row.original.scope_type}:{row.original.scope_id}
-        </Badge>
-      ),
+      meta: { className: 'w-[170px]' },
+      cell: ({ row }) => {
+        const label = `${row.original.scope_type}:${row.original.scope_id}`
+        return (
+          <Badge variant="outline" className="font-mono text-[11px]" title={label}>
+            <span className="truncate">{label}</span>
+          </Badge>
+        )
+      },
     },
     {
       id: 'limits',
       header: t('policies.col.limits'),
+      meta: { className: 'w-auto' },
       cell: ({ row }) => (
-        <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs text-muted-foreground tabular">
           <span>
             {t('policies.limitsSummary', {
               timeout: row.original.exec_timeout_sec ?? t('policies.inherit'),
@@ -237,6 +260,7 @@ export function PoliciesTab({
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[152px]' },
       cell: ({ row }) => (
         <div className="flex justify-end gap-1.5">
           <Button
@@ -272,10 +296,10 @@ export function PoliciesTab({
         title={t('policies.title')}
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={loading ? 'animate-spin' : undefined} />
+            <LoadingButton type="button" variant="outline" size="sm" pending={loading} onClick={() => void load()}>
+              <RefreshCw className="size-3.5" />
               {t('common.refresh')}
-            </Button>
+            </LoadingButton>
             {subTab === 'environments' ? (
               <Button
                 size="sm"
@@ -423,7 +447,11 @@ export function PoliciesTab({
             <DataTable
               columns={columns}
               data={policies}
+              fixedLayout
+              tableClassName="min-w-[720px]"
+              paginationLabels={paginationLabels}
               searchPlaceholder={t('common.search')}
+              searchClearLabel={t('common.clearSearch')}
               emptyLabel={t('policies.overridesEmpty')}
               className="rounded-none border-0"
             />
@@ -438,7 +466,11 @@ export function PoliciesTab({
           <DataTable
             columns={envColumns}
             data={envs}
+            fixedLayout
+            tableClassName="min-w-[540px]"
+            paginationLabels={paginationLabels}
             searchPlaceholder={t('common.search')}
+            searchClearLabel={t('common.clearSearch')}
             emptyLabel={t('catalog.empty.environments')}
           />
         </TabsContent>

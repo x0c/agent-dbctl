@@ -70,7 +70,7 @@ import {
   type TargetRecord,
 } from '../api'
 import { resolveDisplayItem } from '../lib/catalog'
-import { useI18n } from '../lib/i18n'
+import { useI18n, useTablePaginationLabels } from '../lib/i18n'
 import { MetaBadge } from './MetaBadge'
 
 export type CatalogSubTab = 'targets' | 'systems' | 'instances' | 'networks' | 'credentials'
@@ -188,6 +188,7 @@ export function CatalogTab({
   deepLinkCredential?: string | null
 }) {
   const { locale, t } = useI18n()
+  const paginationLabels = useTablePaginationLabels()
   const [subTab, setSubTab] = useState<PrimaryTab>(initialSubTab === 'systems' ? 'systems' : 'targets')
   const [resourceSheet, setResourceSheet] = useState<ResourceKind | null>(
     !deepLinkCredential && (initialSubTab === 'instances' || initialSubTab === 'networks' || initialSubTab === 'credentials')
@@ -959,23 +960,31 @@ export function CatalogTab({
     {
       accessorKey: 'slug',
       header: t('catalog.col.slug'),
-      cell: ({ row }) => <span className="font-mono text-xs font-semibold">{row.original.slug}</span>,
+      meta: { className: 'w-[160px]' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs font-semibold" title={row.original.slug}>{row.original.slug}</span>,
     },
-    { accessorKey: 'name', header: t('catalog.col.name') },
+    {
+      accessorKey: 'name',
+      header: t('catalog.col.name'),
+      meta: { className: 'w-auto' },
+      cell: ({ row }) => <span className="block truncate" title={row.original.name}>{row.original.name}</span>,
+    },
     {
       accessorKey: 'owner',
       header: t('catalog.col.owner'),
-      cell: ({ row }) => <span className="text-xs text-muted-foreground">{row.original.owner || '—'}</span>,
+      meta: { className: 'w-[136px]' },
+      cell: ({ row }) => <span className="block truncate text-xs text-muted-foreground" title={row.original.owner || ''}>{row.original.owner || '—'}</span>,
     },
     {
       id: 'workspaces',
       header: t('catalog.col.workspaces'),
+      meta: { className: 'w-[96px]' },
       cell: ({ row }) => (
         <span
-          className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground"
+          className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground tabular"
           title={(row.original.workspace_paths ?? []).join('\n')}
         >
-          <FolderGit2 className="size-3.5" />
+          <FolderGit2 className="size-3.5 shrink-0" />
           {row.original.workspace_paths?.length ?? 0}
         </span>
       ),
@@ -983,12 +992,13 @@ export function CatalogTab({
     {
       id: 'git_remotes',
       header: t('catalog.col.gitRemotes'),
+      meta: { className: 'w-[96px]' },
       cell: ({ row }) => (
         <span
-          className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground"
+          className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground tabular"
           title={(row.original.git_remotes ?? []).join('\n')}
         >
-          <GitBranch className="size-3.5" />
+          <GitBranch className="size-3.5 shrink-0" />
           {row.original.git_remotes?.length ?? 0}
         </span>
       ),
@@ -996,6 +1006,7 @@ export function CatalogTab({
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[152px]' },
       cell: ({ row }) => (
         <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <Button
@@ -1151,12 +1162,31 @@ export function CatalogTab({
   ]
 
   const netColumns: ColumnDef<NetworkProfileRecord, unknown>[] = [
-    { accessorKey: 'name', header: t('catalog.col.name'), cell: ({ row }) => <span className="font-mono text-xs font-semibold">{row.original.name}</span> },
-    { accessorKey: 'mode', header: t('catalog.col.mode'), cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.mode}</Badge> },
-    { id: 'detail', header: t('catalog.col.endpoint'), cell: ({ row }) => <span className="font-mono text-xs text-muted-foreground">{row.original.bastion_host || row.original.proxy_url || t('catalog.direct')}</span> },
+    {
+      accessorKey: 'name',
+      header: t('catalog.col.name'),
+      meta: { className: 'w-[170px]' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs font-semibold" title={row.original.name}>{row.original.name}</span>,
+    },
+    {
+      accessorKey: 'mode',
+      header: t('catalog.col.mode'),
+      meta: { className: 'w-[120px]' },
+      cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.mode}</Badge>,
+    },
+    {
+      id: 'detail',
+      header: t('catalog.col.endpoint'),
+      meta: { className: 'w-auto' },
+      cell: ({ row }) => {
+        const text = row.original.bastion_host || row.original.proxy_url || t('catalog.direct')
+        return <span className="block truncate font-mono text-xs text-muted-foreground" title={text}>{text}</span>
+      },
+    },
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[152px]' },
       cell: ({ row }) => (
         <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <Button size="sm" variant="outline" onClick={() => { setFormError(null); setNetForm({ ...row.original }); setDialog('networks') }}>{t('common.edit')}</Button>
@@ -1167,13 +1197,34 @@ export function CatalogTab({
   ]
 
   const credColumns: ColumnDef<CredentialProfileRecord, unknown>[] = [
-    { accessorKey: 'name', header: t('catalog.col.name'), cell: ({ row }) => <span className="font-mono text-xs font-semibold">{row.original.name}</span> },
-    { accessorKey: 'kind', header: t('catalog.col.backend'), cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.kind}</Badge> },
-    { accessorKey: 'access_level', header: t('catalog.col.access'), cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.access_level}</Badge> },
-    { id: 'state', header: t('catalog.col.secret'), cell: ({ row }) => <span className="text-xs">{row.original.has_secret ? t('catalog.secretConfigured') : t('catalog.secretMissing')}</span> },
+    {
+      accessorKey: 'name',
+      header: t('catalog.col.name'),
+      meta: { className: 'w-auto' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs font-semibold" title={row.original.name}>{row.original.name}</span>,
+    },
+    {
+      accessorKey: 'kind',
+      header: t('catalog.col.backend'),
+      meta: { className: 'w-[116px]' },
+      cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.kind}</Badge>,
+    },
+    {
+      accessorKey: 'access_level',
+      header: t('catalog.col.access'),
+      meta: { className: 'w-[116px]' },
+      cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.access_level}</Badge>,
+    },
+    {
+      id: 'state',
+      header: t('catalog.col.secret'),
+      meta: { className: 'w-[96px]' },
+      cell: ({ row }) => <span className="block truncate text-xs">{row.original.has_secret ? t('catalog.secretConfigured') : t('catalog.secretMissing')}</span>,
+    },
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[152px]' },
       cell: ({ row }) => (
         <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <Button size="sm" variant="outline" onClick={() => { setFormError(null); setMultilineSecret(false); setCredForm({ ...row.original, secret_value: '' }); setDialog('credentials') }}>{t('common.edit')}</Button>
@@ -1242,10 +1293,10 @@ export function CatalogTab({
               <Download className="size-3.5" />
               {t('catalog.topologyYaml')}
             </Button>
-            <Button variant="outline" size="sm" onClick={() => void loadAll()} disabled={loading}>
-              <RefreshCw className={loading ? 'animate-spin' : undefined} />
+            <LoadingButton type="button" variant="outline" size="sm" pending={loading} onClick={() => void loadAll()}>
+              <RefreshCw className="size-3.5" />
               {t('common.refresh')}
-            </Button>
+            </LoadingButton>
             <Button size="sm" onClick={openCreate}>
               <Plus />
               {t('common.new')}
@@ -1266,7 +1317,9 @@ export function CatalogTab({
           <DataTable
             columns={targetColumns}
             data={filteredTargets}
-            tableClassName="min-w-[920px] table-fixed"
+            fixedLayout
+            tableClassName="min-w-[920px]"
+            paginationLabels={paginationLabels}
             loading={loading}
             manualFiltering
             searchValue={searchQuery}
@@ -1318,8 +1371,12 @@ export function CatalogTab({
           <DataTable
             columns={systemColumns}
             data={systems}
+            fixedLayout
+            tableClassName="min-w-[780px]"
+            paginationLabels={paginationLabels}
             loading={loading}
             searchPlaceholder={t('common.search')}
+            searchClearLabel={t('common.clearSearch')}
             emptyLabel={t('catalog.empty.systems')}
           />
         </TabsContent>
@@ -2139,8 +2196,11 @@ export function CatalogTab({
                   <DataTable
                     columns={instanceColumns}
                     data={instances}
-                    tableClassName="min-w-[840px] table-fixed"
+                    fixedLayout
+                    tableClassName="min-w-[840px]"
+                    paginationLabels={paginationLabels}
                     searchPlaceholder={t('common.search')}
+                    searchClearLabel={t('common.clearSearch')}
                     emptyLabel={t('catalog.empty.instances')}
                     toolbarRight={
                       <Button size="sm" onClick={() => openResourceCreate('instances')}>
@@ -2154,7 +2214,11 @@ export function CatalogTab({
                   <DataTable
                     columns={netColumns}
                     data={networks}
+                    fixedLayout
+                    tableClassName="min-w-[640px]"
+                    paginationLabels={paginationLabels}
                     searchPlaceholder={t('common.search')}
+                    searchClearLabel={t('common.clearSearch')}
                     emptyLabel={t('catalog.empty.networks')}
                     toolbarRight={
                       <Button size="sm" onClick={() => openResourceCreate('networks')}>
@@ -2168,7 +2232,11 @@ export function CatalogTab({
                   <DataTable
                     columns={credColumns}
                     data={credentials}
+                    fixedLayout
+                    tableClassName="min-w-[680px]"
+                    paginationLabels={paginationLabels}
                     searchPlaceholder={t('common.search')}
+                    searchClearLabel={t('common.clearSearch')}
                     emptyLabel={t('catalog.empty.credentials')}
                     toolbarRight={
                       <Button size="sm" onClick={() => openResourceCreate('credentials')}>

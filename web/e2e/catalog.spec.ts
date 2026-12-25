@@ -467,4 +467,29 @@ test.describe('CatalogTab — row test layout & unified Create/Edit database dia
     expect(text).not.toContain('catalog.')
     expect(errors).toEqual([])
   })
+
+  test('all console tabs share localized pagination, fixed-layout zero overflow, and clean dark mode', async ({
+    page,
+  }) => {
+    const errors = await attachErrorTracking(page)
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.setViewportSize({ width: 1280, height: 840 })
+    await page.addInitScript(() => localStorage.setItem('agent-dbctl.locale.v1', 'zh'))
+
+    for (const route of ['/catalog', '/policies', '/policies?subtab=patterns', '/policies?subtab=environments', '/audit', '/drivers', '/approvals']) {
+      await page.goto(`${harness.webUrl}${route}`, { waitUntil: 'domcontentloaded' })
+      await page.waitForSelector('h1', { timeout: 10_000 })
+      const bodyText = await page.locator('main').innerText()
+      expect(bodyText, `${route}: leaked raw English pagination`).not.toMatch(/Showing \d+–\d+ of \d+|Page \d+ of \d+/)
+
+      const tableOverflows = await page.locator('[data-slot="table-container"]').evaluateAll((els) =>
+        els.map((el) => el.scrollWidth - el.clientWidth),
+      )
+      for (const ov of tableOverflows) {
+        expect(ov, `${route}: desktop table horizontal overflow`).toBeLessThanOrEqual(1)
+      }
+    }
+
+    expect(errors).toEqual([])
+  })
 })

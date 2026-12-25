@@ -7,9 +7,11 @@ import {
   FormDialog,
   FormField,
   Input,
+  LoadingButton,
   Notice,
   PageHeader,
-  Panel,
+  PasswordInput,
+  SecretDialog,
   Select,
   SelectContent,
   SelectItem,
@@ -23,7 +25,7 @@ import {
   fmtDateTime,
   toast,
 } from '@x0c/ui'
-import { Check, Copy, KeyRound, Plus, RefreshCw, Shield, Trash2, UserPlus } from 'lucide-react'
+import { Plus, RefreshCw, Shield, Trash2, UserPlus } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
   api,
@@ -36,10 +38,11 @@ import {
   type SystemRecord,
   type UserRecord,
 } from '../api'
-import { useI18n } from '../lib/i18n'
+import { useI18n, useTablePaginationLabels } from '../lib/i18n'
 
 export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
   const { t } = useI18n()
+  const paginationLabels = useTablePaginationLabels()
   const [subTab, setSubTab] = useState<'tokens' | 'users'>('tokens')
   const [tokens, setTokens] = useState<APITokenRecord[]>([])
   const [users, setUsers] = useState<UserRecord[]>([])
@@ -59,7 +62,6 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
   const [tokTTLDays, setTokTTLDays] = useState('30')
   const [tokSaving, setTokSaving] = useState(false)
   const [createdSecret, setCreatedSecret] = useState<string | null>(null)
-  const [copiedSecret, setCopiedSecret] = useState(false)
 
   // New User Dialog (platform_admin)
   const [userOpen, setUserOpen] = useState(false)
@@ -124,7 +126,6 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
         ttl_seconds: days * 86400,
       })
       setCreatedSecret(res.secret_token)
-      setCopiedSecret(false)
       setTokOpen(false)
       setTokName('')
       setTokSystems('')
@@ -210,25 +211,16 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     }
   }
 
-  const copySecret = async () => {
-    if (!createdSecret) return
-    try {
-      await navigator.clipboard.writeText(createdSecret)
-      setCopiedSecret(true)
-    } catch {
-      toast.error(t('access.copyFailed'))
-    }
-  }
-
   const tokenCols: ColumnDef<APITokenRecord, unknown>[] = [
     {
       accessorKey: 'name',
       header: t('access.col.name'),
+      meta: { className: 'w-auto' },
       cell: ({ row }) => (
-        <div>
-          <div className="font-medium">{row.original.name}</div>
+        <div className="min-w-0">
+          <div className="truncate font-medium" title={row.original.name}>{row.original.name}</div>
           {row.original.owner_email && (
-            <div className="text-xs text-muted-foreground">{row.original.owner_email}</div>
+            <div className="truncate text-xs text-muted-foreground" title={row.original.owner_email}>{row.original.owner_email}</div>
           )}
         </div>
       ),
@@ -236,11 +228,13 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     {
       accessorKey: 'token_prefix',
       header: t('access.col.prefix'),
-      cell: ({ row }) => <span className="font-mono text-xs">{row.original.token_prefix}…</span>,
+      meta: { className: 'w-[120px]' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs">{row.original.token_prefix}…</span>,
     },
     {
       accessorKey: 'role_ceiling',
       header: t('access.col.ceiling'),
+      meta: { className: 'w-[164px]' },
       cell: ({ row }) => (
         <div className="flex items-center gap-1.5">
           {row.original.principal_kind === 'human' || !row.original.role_ceiling ? (
@@ -255,12 +249,14 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     {
       id: 'scope',
       header: t('access.col.scope'),
+      meta: { className: 'w-[152px]' },
       cell: ({ row }) => {
         const sys = row.original.allowed_systems?.join(', ') || '*'
         const env = row.original.allowed_envs?.join(', ') || '*'
+        const text = `${sys} / ${env}`
         return (
-          <span className="font-mono text-xs text-muted-foreground">
-            {sys} / {env}
+          <span className="block truncate font-mono text-xs text-muted-foreground" title={text}>
+            {text}
           </span>
         )
       },
@@ -268,11 +264,12 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     {
       accessorKey: 'expires_at_utc',
       header: t('access.col.status'),
+      meta: { className: 'w-[160px]' },
       cell: ({ row }) =>
         row.original.revoked_at_utc ? (
           <Badge variant="destructive">{t('access.revoked')}</Badge>
         ) : (
-          <span className="text-xs text-muted-foreground">
+          <span className="block truncate text-xs text-muted-foreground tabular">
             {row.original.expires_at_utc ? fmtDateTime(row.original.expires_at_utc) : '—'}
           </span>
         ),
@@ -280,6 +277,7 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[110px]' },
       cell: ({ row }) =>
         row.original.revoked_at_utc ? null : (
           <div className="flex justify-end">
@@ -306,16 +304,18 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     {
       accessorKey: 'email',
       header: t('login.email'),
+      meta: { className: 'w-[220px]' },
       cell: ({ row }) => (
-        <div>
-          <div className="font-medium">{row.original.display_name || row.original.email}</div>
-          <div className="font-mono text-xs text-muted-foreground">{row.original.email}</div>
+        <div className="min-w-0">
+          <div className="truncate font-medium" title={row.original.display_name || row.original.email}>{row.original.display_name || row.original.email}</div>
+          <div className="truncate font-mono text-xs text-muted-foreground" title={row.original.email}>{row.original.email}</div>
         </div>
       ),
     },
     {
       id: 'roles',
       header: t('access.col.roles'),
+      meta: { className: 'w-auto' },
       cell: ({ row }) => {
         const userBindings = bindings.filter((b) => b.user_id === row.original.id)
         if (userBindings.length === 0) {
@@ -353,6 +353,7 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     {
       accessorKey: 'status',
       header: t('access.col.status'),
+      meta: { className: 'w-[100px]' },
       cell: ({ row }) => (
         <Badge variant={row.original.status === 'active' ? 'secondary' : 'destructive'}>
           {row.original.status}
@@ -362,6 +363,7 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[200px]' },
       cell: ({ row }) => (
         <div className="flex justify-end gap-2">
           <Button
@@ -399,10 +401,10 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
         title={t('access.title')}
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => void load()}>
+            <LoadingButton type="button" variant="outline" size="sm" pending={loading} onClick={() => void load()}>
               <RefreshCw className="size-3.5" />
               <span>{t('common.refresh')}</span>
-            </Button>
+            </LoadingButton>
             {currentUser.can_manage_users && (
               <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => setUserOpen(true)}>
                 <UserPlus className="size-3.5" />
@@ -419,28 +421,23 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
 
       {error && <Notice tone="error">{error}</Notice>}
 
-      {createdSecret && (
-        <Panel className="border-amber-500/40 bg-amber-500/5 p-4 space-y-2">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2 text-sm font-medium">
-              <KeyRound className="size-4 text-amber-500" />
-              <span>{t('access.secretOnceNotice')}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button type="button" size="sm" variant="outline" className="h-8 gap-1.5" onClick={() => void copySecret()}>
-                {copiedSecret ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                <span>{copiedSecret ? t('access.copied') : t('access.copy')}</span>
-              </Button>
-              <Button type="button" size="sm" variant="ghost" className="h-8" onClick={() => setCreatedSecret(null)}>
-                {t('common.cancel')}
-              </Button>
-            </div>
-          </div>
-          <code className="block break-all rounded border border-border bg-muted px-3 py-2 font-mono text-xs">
-            {createdSecret}
-          </code>
-        </Panel>
-      )}
+      <SecretDialog
+        secret={
+          createdSecret
+            ? {
+                title: t('access.tokenCreated'),
+                items: [{ label: t('access.col.name'), value: createdSecret }],
+              }
+            : null
+        }
+        onClose={() => setCreatedSecret(null)}
+        warningLabel={t('access.secretOnceNotice')}
+        savedLabel={t('common.close')}
+        closeLabel={t('common.close')}
+        copyLabel={t('access.copy')}
+        copiedLabel={t('access.copied')}
+        copyFailedLabel={t('access.copyFailed')}
+      />
 
       <Tabs value={subTab} onValueChange={(v) => setSubTab(v as 'tokens' | 'users')}>
         <TabsList>
@@ -454,6 +451,11 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
           <DataTable
             columns={tokenCols}
             data={tokens}
+            fixedLayout
+            tableClassName="min-w-[840px]"
+            paginationLabels={paginationLabels}
+            searchPlaceholder={t('common.search')}
+            searchClearLabel={t('common.clearSearch')}
             loading={loading}
             emptyLabel={t('access.emptyTokens')}
           />
@@ -464,6 +466,11 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
             <DataTable
               columns={userCols}
               data={users}
+              fixedLayout
+              tableClassName="min-w-[780px]"
+              paginationLabels={paginationLabels}
+              searchPlaceholder={t('common.search')}
+              searchClearLabel={t('common.clearSearch')}
               loading={loading}
               emptyLabel={t('access.emptyUsers')}
             />
@@ -528,8 +535,8 @@ export function AccessTab({ currentUser }: { currentUser: BootstrapUser }) {
           <FormField label={t('access.displayName')}>
             <Input value={userName} onChange={(e) => setUserName(e.target.value)} />
           </FormField>
-          <FormField label={t('login.password')}>
-            <Input type="password" value={userPassword} onChange={(e) => setUserPassword(e.target.value)} />
+          <FormField label={t('login.password')} htmlFor="new-user-password">
+            <PasswordInput id="new-user-password" value={userPassword} onChange={(e) => setUserPassword(e.target.value)} />
           </FormField>
         </div>
       </FormDialog>

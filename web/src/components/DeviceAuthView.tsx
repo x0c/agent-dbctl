@@ -45,7 +45,8 @@ export function DeviceAuthView({
 
   return (
     <div className="min-h-svh bg-background text-foreground flex items-center justify-center p-6">
-      <Panel className="w-full max-w-md space-y-5 p-6">
+      <Panel flush className="mb-0 w-full max-w-md">
+        <div className="space-y-5 p-6">
         <div className="flex items-center gap-2.5">
           <Terminal className="size-5 text-primary" />
           <h1 className="text-lg font-semibold tracking-tight">{t('device.title')}</h1>
@@ -106,6 +107,7 @@ export function DeviceAuthView({
             </div>
           </form>
         )}
+        </div>
       </Panel>
     </div>
   )

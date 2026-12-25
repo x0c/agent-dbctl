@@ -105,7 +105,8 @@ export function FocusedApprovalView({
   if ((error && !approval) || !approval) {
     return (
       <div className="flex min-h-svh items-center justify-center bg-background p-6 text-foreground">
-        <Panel className="w-full max-w-md space-y-4 p-6">
+        <Panel flush className="mb-0 w-full max-w-md">
+          <div className="space-y-4 p-6">
           {error ? (
             <Notice tone="error">{error}</Notice>
           ) : (
@@ -120,6 +121,7 @@ export function FocusedApprovalView({
             <Button type="button" size="sm" variant="outline" onClick={onOpenConsole}>
               {approvalOnly ? t('approvals.focused.backToQueue') : t('device.backToConsole')}
             </Button>
+          </div>
           </div>
         </Panel>
       </div>

@@ -34,7 +34,7 @@ import {
   type SystemRecord,
   type TargetDetail,
 } from '../api'
-import { useI18n, type TranslationKey } from '../lib/i18n'
+import { useI18n, useTablePaginationLabels, type TranslationKey } from '../lib/i18n'
 
 const ENGINES = [
   '*',
@@ -129,7 +129,7 @@ function actionBadge(action: PatternAction) {
   }
   if (action === 'require_approval') {
     return (
-      <Badge variant="outline" className="border-amber-300 bg-amber-50 font-mono text-[11px] text-amber-900">
+      <Badge variant="warning" className="font-mono text-[11px]">
         require_approval
       </Badge>
     )
@@ -169,6 +169,7 @@ export function RiskPatternsPanel({
   targets: TargetDetail[]
 }) {
   const { t } = useI18n()
+  const paginationLabels = useTablePaginationLabels()
   const [rules, setRules] = useState<RiskPatternRule[]>([])
   const [packs, setPacks] = useState<BuiltinRulePack[]>([])
   const [loading, setLoading] = useState(true)
@@ -365,8 +366,9 @@ export function RiskPatternsPanel({
     {
       accessorKey: 'name',
       header: t('patterns.col.rule'),
+      meta: { className: 'w-[152px]' },
       cell: ({ row }) => (
-        <div className="max-w-[140px] truncate font-mono text-xs font-semibold" title={row.original.name}>
+        <div className="truncate font-mono text-xs font-semibold" title={row.original.name}>
           {row.original.name}
         </div>
       ),
@@ -374,11 +376,12 @@ export function RiskPatternsPanel({
     {
       id: 'scope',
       header: t('patterns.col.scope'),
+      meta: { className: 'w-[136px]' },
       cell: ({ row }) => {
         const label = resolveScopeLabel(row.original.scope_type, row.original.scope_id)
         return (
-          <Badge variant="outline" className="max-w-[120px] truncate font-mono text-[11px]" title={label}>
-            {label}
+          <Badge variant="outline" className="font-mono text-[11px]" title={label}>
+            <span className="truncate">{label}</span>
           </Badge>
         )
       },
@@ -386,19 +389,24 @@ export function RiskPatternsPanel({
     {
       id: 'engines',
       header: t('patterns.col.engine'),
-      cell: ({ row }) => (
-        <span className="block max-w-[68px] truncate font-mono text-xs text-muted-foreground">
-          {row.original.engines?.length ? row.original.engines.join(', ') : '*'}
-        </span>
-      ),
+      meta: { className: 'w-[86px]' },
+      cell: ({ row }) => {
+        const text = row.original.engines?.length ? row.original.engines.join(', ') : '*'
+        return (
+          <span className="block truncate font-mono text-xs text-muted-foreground" title={text}>
+            {text}
+          </span>
+        )
+      },
     },
     {
       id: 'condition',
       header: t('patterns.col.condition'),
+      meta: { className: 'w-auto' },
       cell: ({ row }) => {
         const text = summarizeCondition(row.original.condition)
         return (
-          <div className="max-w-[150px] truncate font-mono text-xs text-muted-foreground" title={text}>
+          <div className="truncate font-mono text-xs text-muted-foreground" title={text}>
             {text}
           </div>
         )
@@ -407,11 +415,13 @@ export function RiskPatternsPanel({
     {
       id: 'action',
       header: t('patterns.col.action'),
+      meta: { className: 'w-[144px]' },
       cell: ({ row }) => actionBadge(row.original.action),
     },
     {
       id: 'enabled',
       header: t('patterns.col.on'),
+      meta: { className: 'w-[64px]' },
       cell: ({ row }) => (
         <Switch checked={row.original.enabled} onCheckedChange={(c) => void toggleRuleEnabled(row.original, c)} />
       ),
@@ -419,6 +429,7 @@ export function RiskPatternsPanel({
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[116px]' },
       cell: ({ row }) => (
         <div className="flex justify-end gap-1">
           <Button size="sm" variant="outline" onClick={() => openEditor(row.original)}>
@@ -544,8 +555,12 @@ export function RiskPatternsPanel({
         <DataTable
           columns={columns}
           data={rules}
+          fixedLayout
+          tableClassName="min-w-[840px]"
+          paginationLabels={paginationLabels}
           loading={loading}
           searchPlaceholder={t('common.search')}
+          searchClearLabel={t('common.clearSearch')}
           emptyLabel={t('patterns.emptyRules')}
           className="rounded-none border-0"
         />
@@ -642,12 +657,14 @@ export function RiskPatternsPanel({
             <div className="space-y-3 rounded-md border border-border bg-muted/30 p-3 text-xs">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge
-                  variant={testResult.evaluation.decision === 'deny' ? 'destructive' : 'outline'}
-                  className={
-                    testResult.evaluation.decision === 'require_approval'
-                      ? 'border-amber-300 bg-amber-50 font-mono text-amber-900'
-                      : 'font-mono'
+                  variant={
+                    testResult.evaluation.decision === 'deny'
+                      ? 'destructive'
+                      : testResult.evaluation.decision === 'require_approval'
+                        ? 'warning'
+                        : 'outline'
                   }
+                  className="font-mono"
                 >
                   decision={testResult.evaluation.decision}
                 </Badge>
@@ -667,21 +684,21 @@ export function RiskPatternsPanel({
               {(testResult.matched_rules ?? []).length > 0 && (
                 <div className="space-y-2">
                   {testResult.matched_rules!.map((mr) => (
-                    <div key={`${mr.rule_id}-${mr.rule_name}`} className="rounded border border-amber-300 bg-amber-50/70 p-2.5">
+                    <div key={`${mr.rule_id}-${mr.rule_name}`} className="rounded-md border border-warning/30 bg-warning-soft p-2.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <ShieldAlert className="size-3.5 text-amber-700" />
-                        <span className="font-semibold text-amber-950">{mr.confirm_title || mr.rule_name}</span>
+                        <ShieldAlert className="size-3.5 shrink-0 text-warning" />
+                        <span className="font-semibold text-foreground">{mr.confirm_title || mr.rule_name}</span>
                         {actionBadge(mr.action)}
                         <Badge variant="outline" className="font-mono text-[10px]">
                           {mr.scope}
                         </Badge>
                         {mr.matched_fragment && (
-                          <code className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[11px] text-amber-950">
+                          <code className="rounded border border-border bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
                             {mr.matched_fragment}
                           </code>
                         )}
                       </div>
-                      {mr.confirm_message && <p className="mt-1 text-amber-900">{mr.confirm_message}</p>}
+                      {mr.confirm_message && <p className="mt-1 text-muted-foreground">{mr.confirm_message}</p>}
                     </div>
                   ))}
                 </div>

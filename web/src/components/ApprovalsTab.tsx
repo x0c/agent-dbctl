@@ -1,4 +1,4 @@
-import { Button, Notice, PageHeader, Panel, toast } from '@x0c/ui'
+import { Button, LoadingButton, Notice, PageHeader, Panel, SegmentedControl, toast } from '@x0c/ui'
 import { PanelLeftClose, PanelLeftOpen, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -125,30 +125,16 @@ export function ApprovalsTab({
         title={t('approvals.title')}
         actions={
           <div className="flex items-center gap-2">
-            <div className="flex h-8 items-center rounded-md border border-border bg-card p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setFilterStatus('pending')}
-                className={`h-full cursor-pointer rounded-sm px-2.5 font-medium transition-colors ${
-                  filterStatus === 'pending'
-                    ? 'bg-primary text-primary-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                {t('approvals.pending')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilterStatus('all')}
-                className={`h-full cursor-pointer rounded-sm px-2.5 font-medium transition-colors ${
-                  filterStatus === 'all'
-                    ? 'bg-primary text-primary-foreground'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                {t('approvals.all')}
-              </button>
-            </div>
+            <SegmentedControl
+              size="sm"
+              ariaLabel={t('approvals.title')}
+              value={filterStatus}
+              onValueChange={setFilterStatus}
+              options={[
+                { value: 'pending', label: t('approvals.pending') },
+                { value: 'all', label: t('approvals.all') },
+              ]}
+            />
             {items.length > 1 && (
               <Button
                 type="button"
@@ -176,10 +162,10 @@ export function ApprovalsTab({
                 )}
               </Button>
             )}
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={loading ? 'animate-spin' : undefined} />
+            <LoadingButton type="button" variant="outline" size="sm" pending={loading} onClick={() => void load()}>
+              <RefreshCw className="size-3.5" />
               {t('common.refresh')}
-            </Button>
+            </LoadingButton>
           </div>
         }
       />

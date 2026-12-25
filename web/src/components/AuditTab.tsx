@@ -3,15 +3,11 @@ import {
   Button,
   type ColumnDef,
   DataTable,
+  DetailSheet,
   FilterSelect,
   LoadingButton,
   Notice,
   PageHeader,
-  Sheet,
-  SheetBody,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
   Tabs,
   TabsContent,
   TabsList,
@@ -29,11 +25,12 @@ import {
   type OperationRecord,
 } from '../api'
 import { resolveDisplayItem } from '../lib/catalog'
-import { useI18n } from '../lib/i18n'
+import { useI18n, useTablePaginationLabels } from '../lib/i18n'
 import { MetaBadge } from './MetaBadge'
 
 export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
   const { locale, t } = useI18n()
+  const paginationLabels = useTablePaginationLabels()
   const [view, setView] = useState<'operations' | 'chain'>('operations')
   const [ops, setOps] = useState<OperationRecord[]>([])
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([])
@@ -120,9 +117,10 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
     {
       accessorKey: 'created_at_utc',
       header: t('audit.col.time'),
+      meta: { className: 'w-[96px]' },
       cell: ({ row }) => (
         <span
-          className="font-mono text-xs text-muted-foreground whitespace-nowrap"
+          className="block truncate font-mono text-xs text-muted-foreground tabular"
           title={fmtDateTime(row.original.created_at_utc)}
         >
           {new Date(row.original.created_at_utc).toLocaleTimeString([], { hour12: false })}
@@ -132,8 +130,9 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
     {
       accessorKey: 'target_ref',
       header: t('audit.col.target'),
+      meta: { className: 'w-[180px]' },
       cell: ({ row }) => (
-        <span className="block max-w-[170px] truncate font-mono text-xs font-semibold" title={row.original.target_ref}>
+        <span className="block truncate font-mono text-xs font-semibold" title={row.original.target_ref}>
           {row.original.target_ref}
         </span>
       ),
@@ -141,24 +140,28 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
     {
       id: 'env',
       header: t('audit.col.env'),
+      meta: { className: 'w-[104px]' },
       cell: ({ row }) => <MetaBadge items={catalog.environments} code={row.original.environment_code} />,
     },
     {
       id: 'risk',
       header: t('audit.col.risk'),
+      meta: { className: 'w-[112px]' },
       cell: ({ row }) => <MetaBadge items={catalog.risk_levels} code={row.original.risk_level} />,
     },
     {
       id: 'status',
       header: t('audit.col.status'),
+      meta: { className: 'w-[112px]' },
       cell: ({ row }) => <MetaBadge items={catalog.operation_statuses} code={row.original.status} />,
     },
     {
       accessorKey: 'query_redacted',
       header: t('audit.col.query'),
+      meta: { className: 'w-auto' },
       cell: ({ row }) => (
         <span
-          className="block max-w-[170px] truncate font-mono text-xs text-muted-foreground"
+          className="block truncate font-mono text-xs text-muted-foreground"
           title={row.original.query_redacted}
         >
           {row.original.query_redacted}
@@ -168,9 +171,10 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[96px]' },
       cell: ({ row }) => (
         <div className="flex justify-end">
-          <Button size="sm" variant="outline" onClick={() => setSelectedOp(row.original)}>
+          <Button type="button" size="sm" variant="outline" onClick={() => setSelectedOp(row.original)}>
             {t('audit.inspect')}
           </Button>
         </div>
@@ -179,35 +183,45 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
   ]
 
   const auditColumns: ColumnDef<AuditEntry, unknown>[] = [
-    { accessorKey: 'seq', header: '#', cell: ({ row }) => <span className="font-mono text-xs">{row.original.seq}</span> },
+    {
+      accessorKey: 'seq',
+      header: '#',
+      meta: { className: 'w-[68px]' },
+      cell: ({ row }) => <span className="font-mono text-xs tabular">{row.original.seq}</span>,
+    },
     {
       accessorKey: 'created_at_utc',
       header: t('audit.col.time'),
-      cell: ({ row }) => <span className="font-mono text-xs text-muted-foreground">{fmtDateTime(row.original.created_at_utc)}</span>,
+      meta: { className: 'w-[168px]' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs text-muted-foreground tabular">{fmtDateTime(row.original.created_at_utc)}</span>,
     },
     {
       accessorKey: 'actor',
       header: t('audit.col.actor'),
-      cell: ({ row }) => <span className="font-mono text-xs">{row.original.actor}</span>,
+      meta: { className: 'w-[160px]' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs" title={row.original.actor}>{row.original.actor}</span>,
     },
     {
       accessorKey: 'action',
       header: t('audit.col.action'),
+      meta: { className: 'w-[168px]' },
       cell: ({ row }) => (
-        <Badge variant="outline" className="font-mono text-[11px]">
-          {row.original.action}
+        <Badge variant="outline" className="font-mono text-[11px]" title={row.original.action}>
+          <span className="truncate">{row.original.action}</span>
         </Badge>
       ),
     },
     {
       accessorKey: 'target_id',
       header: t('audit.col.target'),
-      cell: ({ row }) => <span className="truncate font-mono text-xs">{row.original.target_id}</span>,
+      meta: { className: 'w-auto' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs" title={row.original.target_id}>{row.original.target_id}</span>,
     },
     {
       accessorKey: 'entry_hash',
       header: t('audit.col.hash'),
-      cell: ({ row }) => <span className="font-mono text-xs text-muted-foreground">{row.original.entry_hash.slice(0, 12)}</span>,
+      meta: { className: 'w-[120px]' },
+      cell: ({ row }) => <span className="block truncate font-mono text-xs text-muted-foreground tabular">{row.original.entry_hash.slice(0, 12)}</span>,
     },
   ]
 
@@ -217,14 +231,14 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
         title={t('audit.title')}
         actions={
           <div className="flex items-center gap-2">
-            <LoadingButton variant="outline" size="sm" pending={verifying} onClick={() => void handleVerify()}>
+            <LoadingButton type="button" variant="outline" size="sm" pending={verifying} onClick={() => void handleVerify()}>
               <ShieldCheck className="size-3.5" />
               {t('audit.verifyChain')}
             </LoadingButton>
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={loading ? 'animate-spin' : undefined} />
+            <LoadingButton type="button" variant="outline" size="sm" pending={loading} onClick={() => void load()}>
+              <RefreshCw className="size-3.5" />
               {t('common.refresh')}
-            </Button>
+            </LoadingButton>
           </div>
         }
       />
@@ -254,6 +268,9 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
           <DataTable
             columns={opColumns}
             data={ops}
+            fixedLayout
+            tableClassName="min-w-[880px]"
+            paginationLabels={paginationLabels}
             loading={loading}
             manualFiltering
             searchValue={search}
@@ -304,6 +321,9 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
           <DataTable
             columns={auditColumns}
             data={filteredAuditEntries}
+            fixedLayout
+            tableClassName="min-w-[860px]"
+            paginationLabels={paginationLabels}
             loading={loading}
             searchPlaceholder={t('audit.chainSearchPlaceholder')}
             searchClearLabel={t('common.clearSearch')}
@@ -330,72 +350,70 @@ export function AuditTab({ catalog }: { catalog: DisplayCatalog }) {
         </TabsContent>
       </Tabs>
 
-      <Sheet open={Boolean(selectedOp)} onOpenChange={(o) => !o && setSelectedOp(null)}>
-        <SheetContent>
-          <SheetHeader>
-            <SheetTitle>{t('audit.sheetTitle', { id: selectedOp?.id ?? '' })}</SheetTitle>
-          </SheetHeader>
-          <SheetBody>
-            {selectedOp && (
-              <div className="space-y-4 text-xs">
-                <div className="flex flex-wrap gap-2">
-                  <MetaBadge items={catalog.environments} code={selectedOp.environment_code} />
-                  <MetaBadge items={catalog.engines} code={selectedOp.engine} />
-                  <MetaBadge items={catalog.risk_levels} code={selectedOp.risk_level} />
-                  <MetaBadge items={catalog.operation_statuses} code={selectedOp.status} />
-                </div>
-                <div className="grid grid-cols-2 gap-2 rounded-md border border-border p-3">
-                  <div>
-                    <span className="text-muted-foreground">{t('audit.detail.target')}</span>{' '}
-                    <span className="font-mono">{selectedOp.target_ref}</span>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground">{t('audit.detail.actor')}</span>{' '}
-                    <span className="font-mono">{selectedOp.actor}</span>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground">{t('audit.detail.rows')}</span>{' '}
-                    <span className="font-mono">
-                      {selectedOp.fetched_rows} / {selectedOp.returned_rows}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground">{t('audit.detail.truncated')}</span>{' '}
-                    <span className="font-mono">
-                      {String(selectedOp.truncated)} {selectedOp.cutoff_reason}
-                    </span>
-                  </div>
-                </div>
-                {selectedOp.reason && (
-                  <div>
-                    <div className="mb-1 text-muted-foreground">{t('audit.detail.reason')}</div>
-                    <div className="rounded-md border border-border p-2.5 text-sm">{selectedOp.reason}</div>
-                  </div>
-                )}
-                <div>
-                  <div className="mb-1 text-muted-foreground">{t('audit.detail.queryText')}</div>
-                  <pre className="max-h-60 overflow-auto rounded-md border border-border bg-muted/40 p-3 font-mono whitespace-pre-wrap break-all">
-                    {selectedOp.query_text}
-                  </pre>
-                </div>
-                {selectedOp.preflight?.plan_summary && (
-                  <div>
-                    <div className="mb-1 text-muted-foreground">{t('audit.detail.preflight')}</div>
-                    <pre className="overflow-auto rounded-md border border-border bg-muted/30 p-2.5 font-mono whitespace-pre-wrap">
-                      {selectedOp.preflight.plan_summary}
-                    </pre>
-                  </div>
-                )}
-                {selectedOp.error_message && (
-                  <Notice tone="error">
-                    [{selectedOp.error_code}] {selectedOp.error_message}
-                  </Notice>
-                )}
+      <DetailSheet
+        open={Boolean(selectedOp)}
+        onOpenChange={(o) => !o && setSelectedOp(null)}
+        title={t('audit.sheetTitle', { id: selectedOp?.id ?? '' })}
+        closeLabel={t('common.close')}
+      >
+        {selectedOp && (
+          <div className="space-y-4 text-xs">
+            <div className="flex flex-wrap gap-2">
+              <MetaBadge items={catalog.environments} code={selectedOp.environment_code} />
+              <MetaBadge items={catalog.engines} code={selectedOp.engine} />
+              <MetaBadge items={catalog.risk_levels} code={selectedOp.risk_level} />
+              <MetaBadge items={catalog.operation_statuses} code={selectedOp.status} />
+            </div>
+            <div className="grid grid-cols-2 gap-2 rounded-md border border-border p-3 [&>*]:min-w-0">
+              <div>
+                <span className="text-muted-foreground">{t('audit.detail.target')}</span>{' '}
+                <span className="font-mono [overflow-wrap:anywhere]">{selectedOp.target_ref}</span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">{t('audit.detail.actor')}</span>{' '}
+                <span className="font-mono [overflow-wrap:anywhere]">{selectedOp.actor}</span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">{t('audit.detail.rows')}</span>{' '}
+                <span className="font-mono tabular">
+                  {selectedOp.fetched_rows} / {selectedOp.returned_rows}
+                </span>
+              </div>
+              <div>
+                <span className="text-muted-foreground">{t('audit.detail.truncated')}</span>{' '}
+                <span className="font-mono">
+                  {String(selectedOp.truncated)} {selectedOp.cutoff_reason}
+                </span>
+              </div>
+            </div>
+            {selectedOp.reason && (
+              <div>
+                <div className="mb-1 text-muted-foreground">{t('audit.detail.reason')}</div>
+                <div className="rounded-md border border-border p-2.5 text-sm">{selectedOp.reason}</div>
               </div>
             )}
-          </SheetBody>
-        </SheetContent>
-      </Sheet>
+            <div>
+              <div className="mb-1 text-muted-foreground">{t('audit.detail.queryText')}</div>
+              <pre className="max-h-60 overflow-auto rounded-md border border-border bg-muted/40 p-3 font-mono break-words [overflow-wrap:anywhere] whitespace-pre-wrap">
+                {selectedOp.query_text}
+              </pre>
+            </div>
+            {selectedOp.preflight?.plan_summary && (
+              <div>
+                <div className="mb-1 text-muted-foreground">{t('audit.detail.preflight')}</div>
+                <pre className="overflow-auto rounded-md border border-border bg-muted/30 p-2.5 font-mono break-words [overflow-wrap:anywhere] whitespace-pre-wrap">
+                  {selectedOp.preflight.plan_summary}
+                </pre>
+              </div>
+            )}
+            {selectedOp.error_message && (
+              <Notice tone="error">
+                [{selectedOp.error_code}] {selectedOp.error_message}
+              </Notice>
+            )}
+          </div>
+        )}
+      </DetailSheet>
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import { BrandMark, Button, FormField, Input, LoadingButton, Notice, Panel } from '@x0c/ui'
+import { BrandMark, Button, FormField, Input, LoadingButton, Notice, Panel, PasswordInput } from '@x0c/ui'
 import { ChevronDown, KeyRound } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, type PublicAuthInfo } from '../api'
@@ -153,8 +153,9 @@ export function LoginView({
                 onSubmit={(e) => void handleLocalLogin(e)}
                 className={`space-y-4 ${oidcEnabled ? 'border-t border-border pt-4' : ''}`}
               >
-                <FormField label={t('login.email')}>
+                <FormField label={t('login.email')} htmlFor="login-email">
                   <Input
+                    id="login-email"
                     type="email"
                     autoComplete="username"
                     value={email}
@@ -162,9 +163,9 @@ export function LoginView({
                     placeholder="admin@localhost"
                   />
                 </FormField>
-                <FormField label={t('login.password')}>
-                  <Input
-                    type="password"
+                <FormField label={t('login.password')} htmlFor="login-password">
+                  <PasswordInput
+                    id="login-password"
                     autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
