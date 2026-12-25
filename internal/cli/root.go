@@ -2225,11 +2225,34 @@ func detectWorkspaceContext(ctx context.Context, noWorkspace bool) (string, []st
 
 var openBrowserFn = approval.OpenBrowser
 
+func isHeadlessCIEnv() bool {
+	for _, key := range []string{
+		"GITHUB_ACTIONS",
+		"GITLAB_CI",
+		"BUILDKITE",
+		"CIRCLECI",
+		"JENKINS_URL",
+		"TEAMCITY_VERSION",
+		"TF_BUILD",
+		"CODEBUILD_BUILD_ID",
+		"TRAVIS",
+		"BITBUCKET_BUILD_NUMBER",
+	} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return true
+		}
+	}
+	if runtime.GOOS == "linux" && strings.TrimSpace(os.Getenv("DISPLAY")) == "" && strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" {
+		return true
+	}
+	return false
+}
+
 func resolveAutoOpenApprovalURL(rawURL string) (string, bool) {
 	if os.Getenv(config.EnvNoBrowser) == "1" {
 		return "", false
 	}
-	if ci := strings.TrimSpace(os.Getenv("CI")); ci == "1" || strings.EqualFold(ci, "true") {
+	if isHeadlessCIEnv() {
 		return "", false
 	}
 	clean := approval.SanitizeTicketURL(rawURL)

@@ -43,9 +43,14 @@ func TestResolveAutoOpenApprovalURL(t *testing.T) {
 	}
 
 	t.Setenv(config.EnvNoBrowser, "")
-	t.Setenv("CI", "true")
+	t.Setenv("CI", "1")
+	if got, ok := resolveAutoOpenApprovalURL("https://dbctl.caozc.com/approvals/apr_123"); !ok || got != "https://dbctl.caozc.com/approvals/apr_123" {
+		t.Fatalf("expected generic CI=1 (coding-agent shell) to still allow auto-open, got (%q, %v)", got, ok)
+	}
+
+	t.Setenv("GITHUB_ACTIONS", "true")
 	if _, ok := resolveAutoOpenApprovalURL("https://dbctl.caozc.com/approvals/apr_123"); ok {
-		t.Fatal("expected CI=true to suppress auto-open")
+		t.Fatal("expected GITHUB_ACTIONS=true to suppress auto-open")
 	}
 }
 
