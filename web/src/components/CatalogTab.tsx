@@ -790,17 +790,18 @@ export function CatalogTab({
     {
       accessorKey: 'target.ref',
       header: t('catalog.col.target'),
+      meta: { className: 'w-auto' },
       cell: ({ row }) => (
         <div
           data-target-ref={row.original.target.ref}
-          className="flex max-w-[240px] min-w-0 items-center gap-1.5"
+          className="flex w-full min-w-0 items-center gap-1.5"
           title={`${row.original.target.ref}${row.original.target.database_name ? ` (${row.original.target.database_name})` : ''}`}
         >
           <span className="min-w-0 truncate font-mono text-xs font-semibold">{row.original.target.ref}</span>
           {row.original.target.alias && (
             <Badge
               variant="outline"
-              className="max-w-[100px] shrink-0 justify-start font-mono text-[11px]"
+              className="max-w-[112px] shrink-0 justify-start font-mono text-[11px]"
               title={row.original.target.alias}
             >
               <span className="truncate">{row.original.target.alias}</span>
@@ -812,8 +813,12 @@ export function CatalogTab({
     {
       id: 'system',
       header: t('catalog.col.system'),
+      meta: { className: 'w-[100px]' },
       cell: ({ row }) => (
-        <span className="block max-w-[96px] truncate font-mono text-xs">
+        <span
+          className="block truncate font-mono text-xs"
+          title={row.original.owner_system?.slug ?? row.original.target.owner_system_id}
+        >
           {row.original.owner_system?.slug ?? row.original.target.owner_system_id}
           {(row.original.linked_systems?.length ?? 0) > 0 && ` (+${row.original.linked_systems?.length})`}
         </span>
@@ -822,22 +827,25 @@ export function CatalogTab({
     {
       id: 'env',
       header: t('catalog.col.env'),
+      meta: { className: 'w-[104px]' },
       cell: ({ row }) => <MetaBadge items={catalog.environments} code={row.original.target.environment_code} />,
     },
     {
       id: 'engine',
       header: t('catalog.col.engine'),
+      meta: { className: 'w-[122px]' },
       cell: ({ row }) =>
         row.original.instance ? <MetaBadge items={catalog.engines} code={row.original.instance.engine} /> : '—',
     },
     {
       id: 'health',
       header: t('catalog.col.status'),
+      meta: { className: 'w-[136px]' },
       cell: ({ row }) => {
         const ref = row.original.target.ref
         const p = pingByTargetRef[ref]
         if (!p) {
-          return <span className="font-mono text-xs text-muted-foreground">{row.original.target.status}</span>
+          return <span className="block truncate font-mono text-xs text-muted-foreground">{row.original.target.status}</span>
         }
         if (p.reachable) {
           return (
@@ -860,7 +868,7 @@ export function CatalogTab({
                 type="button"
                 aria-label={t('catalog.pingDetailsAria', { ref })}
                 title={errText}
-                className="inline-flex max-w-[140px] cursor-pointer items-center gap-1 rounded-md border border-destructive/25 bg-destructive/5 px-2 py-0.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-foreground"
+                className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-destructive/25 bg-destructive/5 px-2 py-0.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-foreground"
               >
                 <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-destructive" />
                 <span className="min-w-0 truncate">{t('catalog.unreachable')}</span>
@@ -910,6 +918,7 @@ export function CatalogTab({
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[224px]' },
       cell: ({ row }) => (
         <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <LoadingButton
@@ -1035,8 +1044,9 @@ export function CatalogTab({
     {
       accessorKey: 'name',
       header: t('catalog.col.instance'),
+      meta: { className: 'w-auto' },
       cell: ({ row }) => (
-        <span className="block max-w-[150px] truncate font-mono text-xs font-semibold" title={row.original.name}>
+        <span className="block truncate font-mono text-xs font-semibold" title={row.original.name}>
           {row.original.name}
         </span>
       ),
@@ -1044,11 +1054,13 @@ export function CatalogTab({
     {
       accessorKey: 'engine',
       header: t('catalog.col.engine'),
+      meta: { className: 'w-[116px]' },
       cell: ({ row }) => <MetaBadge items={catalog.engines} code={row.original.engine} />,
     },
     {
       id: 'endpoint',
       header: t('catalog.col.endpoint'),
+      meta: { className: 'w-[168px]' },
       cell: ({ row }) => {
         const isSQLite = row.original.engine === 'sqlite'
         const raw = isSQLite
@@ -1056,7 +1068,7 @@ export function CatalogTab({
           : `${row.original.host}:${row.original.port || DEFAULT_ENGINE_PORTS[row.original.engine] || 'default'}`
         const display = isSQLite ? raw.replace(/^\/Users\/[^/]+/, '~') : raw
         return (
-          <span className="block max-w-[230px] truncate font-mono text-xs text-muted-foreground" title={raw}>
+          <span className="block truncate font-mono text-xs text-muted-foreground" title={raw}>
             {display}
           </span>
         )
@@ -1065,11 +1077,13 @@ export function CatalogTab({
     {
       accessorKey: 'role',
       header: t('catalog.col.role'),
+      meta: { className: 'w-[96px]' },
       cell: ({ row }) => <Badge variant="outline" className="font-mono text-[11px]">{row.original.role}</Badge>,
     },
     {
       id: 'actions',
       header: '',
+      meta: { className: 'w-[336px]' },
       cell: ({ row }) => (
         <div className="flex shrink-0 items-center justify-end gap-1.5 whitespace-nowrap">
           <LoadingButton
@@ -1252,6 +1266,7 @@ export function CatalogTab({
           <DataTable
             columns={targetColumns}
             data={filteredTargets}
+            tableClassName="min-w-[920px] table-fixed"
             loading={loading}
             manualFiltering
             searchValue={searchQuery}
@@ -2124,6 +2139,7 @@ export function CatalogTab({
                   <DataTable
                     columns={instanceColumns}
                     data={instances}
+                    tableClassName="min-w-[840px] table-fixed"
                     searchPlaceholder={t('common.search')}
                     emptyLabel={t('catalog.empty.instances')}
                     toolbarRight={

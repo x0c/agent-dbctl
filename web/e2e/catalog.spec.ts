@@ -208,6 +208,137 @@ test.describe('CatalogTab — row test layout & unified Create/Edit database dia
     expect(errors).toEqual([])
   })
 
+  test('clicking Test causes zero horizontal column or button shift during pending, failure, and success', async ({
+    page,
+  }) => {
+    const errors = await attachErrorTracking(page)
+    await page.addInitScript(() => localStorage.setItem('agent-dbctl.locale.v1', 'zh'))
+    await page.goto(`${harness.webUrl}/catalog`, { waitUntil: 'domcontentloaded' })
+
+    const pgRow = page.locator('tbody tr', { hasText: 'alphaforge/prod/postgres' })
+    const sqliteRow = page.locator('tbody tr', { hasText: 'alphaforge/dev/sample' })
+    await expect(pgRow).toBeVisible()
+    await expect(sqliteRow).toBeVisible()
+
+    const snapshotTable = async () =>
+      page.locator('[data-slot="table-container"]').evaluate((tc) => {
+        const headers = Array.from(tc.querySelectorAll('thead th')).map((el) => {
+          const r = el.getBoundingClientRect()
+          return { left: r.left, width: r.width }
+        })
+        const rows = Array.from(tc.querySelectorAll('tbody tr')).map((tr) => ({
+          cells: Array.from(tr.querySelectorAll('td')).map((td) => {
+            const r = td.getBoundingClientRect()
+            return { left: r.left, width: r.width }
+          }),
+          buttons: Array.from(tr.querySelectorAll('td:last-child button')).map((btn) => {
+            const r = btn.getBoundingClientRect()
+            return {
+              text: btn.textContent?.trim() ?? '',
+              left: r.left,
+              width: r.width,
+              svgCount: btn.querySelectorAll('svg').length,
+            }
+          }),
+        }))
+        return { overflowPx: tc.scrollWidth - tc.clientWidth, headers, rows }
+      })
+
+    const assertZeroShift = (
+      label: string,
+      base: Awaited<ReturnType<typeof snapshotTable>>,
+      cur: Awaited<ReturnType<typeof snapshotTable>>,
+    ) => {
+      expect(cur.overflowPx, `${label}: table horizontal overflow`).toBeLessThanOrEqual(1)
+      expect(cur.headers.length).toBe(base.headers.length)
+      for (let i = 0; i < base.headers.length; i++) {
+        expect(Math.abs(cur.headers[i].left - base.headers[i].left), `${label}: header[${i}] left shifted`).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(cur.headers[i].width - base.headers[i].width), `${label}: header[${i}] width shifted`).toBeLessThanOrEqual(0.5)
+      }
+      for (let r = 0; r < base.rows.length; r++) {
+        for (let c = 0; c < base.rows[r].cells.length; c++) {
+          expect(Math.abs(cur.rows[r].cells[c].left - base.rows[r].cells[c].left), `${label}: row[${r}] cell[${c}] left shifted`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(cur.rows[r].cells[c].width - base.rows[r].cells[c].width), `${label}: row[${r}] cell[${c}] width shifted`).toBeLessThanOrEqual(0.5)
+        }
+        for (let b = 0; b < base.rows[r].buttons.length; b++) {
+          expect(Math.abs(cur.rows[r].buttons[b].left - base.rows[r].buttons[b].left), `${label}: row[${r}] button[${b}] left shifted`).toBeLessThanOrEqual(0.5)
+          expect(Math.abs(cur.rows[r].buttons[b].width - base.rows[r].buttons[b].width), `${label}: row[${r}] button[${b}] width shifted`).toBeLessThanOrEqual(0.5)
+          expect(cur.rows[r].buttons[b].svgCount, `${label}: row[${r}] button[${b}] duplicated icon`).toBeLessThanOrEqual(1)
+        }
+      }
+    }
+
+    const before = await snapshotTable()
+
+    // Hold the first /test call in-flight so we measure exact geometry DURING pending state.
+    let markObserved!: () => void
+    let releaseHold!: () => void
+    const observed = new Promise<void>((resolve) => {
+      markObserved = resolve
+    })
+    const hold = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+
+    await page.route('**/api/v1/targets/*/test', async (route) => {
+      markObserved()
+      await hold
+      await route.continue().catch(() => undefined)
+    })
+
+    try {
+      const pgTestBtn = pgRow.getByRole('button', { name: '测试' })
+      await pgTestBtn.click()
+      await observed
+      await expect(pgTestBtn).toHaveAttribute('aria-busy', 'true')
+
+      const duringFailPending = await snapshotTable()
+      assertZeroShift('during-pending-fail', before, duringFailPending)
+
+      releaseHold()
+      await page.unroute('**/api/v1/targets/*/test')
+      await expect(pgRow.getByRole('button', { name: /查看 .* 的连接失败详情/ })).toBeVisible({ timeout: 15_000 })
+
+      const afterFail = await snapshotTable()
+      assertZeroShift('after-fail', before, afterFail)
+
+      // Also test a successful probe (SQLite) for zero shift during pending and after success.
+      let markOkObserved!: () => void
+      let releaseOkHold!: () => void
+      const okObserved = new Promise<void>((resolve) => {
+        markOkObserved = resolve
+      })
+      const okHold = new Promise<void>((resolve) => {
+        releaseOkHold = resolve
+      })
+      await page.route('**/api/v1/targets/*/test', async (route) => {
+        markOkObserved()
+        await okHold
+        await route.continue().catch(() => undefined)
+      })
+
+      const sqliteTestBtn = sqliteRow.getByRole('button', { name: '测试' })
+      await sqliteTestBtn.click()
+      await okObserved
+      await expect(sqliteTestBtn).toHaveAttribute('aria-busy', 'true')
+
+      const duringOkPending = await snapshotTable()
+      assertZeroShift('during-pending-ok', before, duringOkPending)
+
+      releaseOkHold()
+      await page.unroute('**/api/v1/targets/*/test')
+      await expect(sqliteRow.getByText(/\d+ms/)).toBeVisible({ timeout: 10_000 })
+
+      const afterOk = await snapshotTable()
+      assertZeroShift('after-ok', before, afterOk)
+    } finally {
+      releaseHold()
+      await page.unroute('**/api/v1/targets/*/test').catch(() => undefined)
+    }
+
+    expect(errors).toEqual([])
+  })
+
   test('Create and Edit database dialogs share identical structure and persist inline edits across reload', async ({
     page,
   }) => {
