@@ -5,6 +5,12 @@
 mode: server
 listen_addr: 0.0.0.0:8080
 
+# Optional isolated internal listener serving Prometheus /metrics and /healthz.
+# Bind strictly on a private/overlay interface (never expose via public ingress).
+# metrics_listen_addr: 0.0.0.0:9095
+# Background connectivity probe interval for active targets feeding agent_dbctl_target_probe_up (0 disables).
+# target_probe_interval: 5m
+
 # Public origin seen by browsers and CLI clients.
 # Non-loopback URLs must use https:// (overridden by AGENT_DBCTL_PUBLIC_URL).
 public_url: http://127.0.0.1:8080

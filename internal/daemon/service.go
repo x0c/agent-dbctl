@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"sort"
@@ -77,6 +78,8 @@ type Service struct {
 	secretPolicy secrets.ServerPolicy
 	oidcClient   *auth.OIDCClient
 	identity     Identity
+	logger       *slog.Logger
+	metrics      *ServerMetrics
 
 	rootCtx    context.Context
 	cancelRoot context.CancelFunc
@@ -594,6 +597,10 @@ func (s *Service) resolveCredentialProfile(ctx context.Context, credID string) *
 }
 
 func (s *Service) openDriverConn(ctx context.Context, detail types.TargetDetail, credMode types.AccessLevel, preferReplica bool) (driver.Conn, error) {
+	return s.openDriverConnOpts(ctx, detail, credMode, credMode == types.AccessReadOnly, preferReplica, false)
+}
+
+func (s *Service) openDriverConnOpts(ctx context.Context, detail types.TargetDetail, credMode types.AccessLevel, readOnlySession bool, preferReplica bool, bypassPool bool) (driver.Conn, error) {
 	if detail.Instance == nil {
 		return nil, fmt.Errorf("target %q references missing instance", detail.Target.Ref)
 	}
@@ -634,10 +641,10 @@ func (s *Service) openDriverConn(ctx context.Context, detail types.TargetDetail,
 	}
 
 	var chosenCred *types.CredentialProfile
-	readOnly := credMode == types.AccessReadOnly
-	if readOnly && detail.ROCredential != nil {
+	readOnly := readOnlySession
+	if credMode == types.AccessReadOnly && detail.ROCredential != nil {
 		chosenCred = detail.ROCredential
-	} else if !readOnly && detail.RWCredential != nil {
+	} else if credMode == types.AccessReadWrite && detail.RWCredential != nil {
 		chosenCred = detail.RWCredential
 	} else if detail.ROCredential != nil {
 		chosenCred = detail.ROCredential
@@ -705,7 +712,7 @@ func (s *Service) openDriverConn(ctx context.Context, detail types.TargetDetail,
 		return conn, nil
 	}
 
-	if s.connPool == nil || !readOnly || driver.ShouldBypassPool(connCfg) || (drv.Metadata().Tier == "plugin" && needsBridge) {
+	if bypassPool || s.connPool == nil || !readOnly || credMode != types.AccessReadOnly || driver.ShouldBypassPool(connCfg) || (drv.Metadata().Tier == "plugin" && needsBridge) {
 		return openFresh(ctx)
 	}
 
@@ -765,6 +772,9 @@ func (s *Service) PingTarget(ctx context.Context, detail types.TargetDetail) typ
 			}
 		}
 		res.Error = msg
+		if detail.Target.Status == types.TargetActive {
+			s.metrics.SetTargetProbe(detail.Target.Ref, detail.Target.EnvironmentCode, res.Engine, false, res.LatencyMs)
+		}
 		return res
 	}
 	defer func() { _ = conn.Close() }()
@@ -785,12 +795,18 @@ func (s *Service) PingTarget(ctx context.Context, detail types.TargetDetail) typ
 	if err != nil {
 		res.Reachable = false
 		res.Error = err.Error()
+		if detail.Target.Status == types.TargetActive {
+			s.metrics.SetTargetProbe(detail.Target.Ref, detail.Target.EnvironmentCode, res.Engine, false, res.LatencyMs)
+		}
 		return res
 	}
 	res.Reachable = pingOut.Reachable
 	res.Error = pingOut.Error
 	if !res.Reachable && strings.TrimSpace(res.Error) == "" {
 		res.Error = "connectivity probe failed without a driver error message"
+	}
+	if detail.Target.Status == types.TargetActive {
+		s.metrics.SetTargetProbe(detail.Target.Ref, detail.Target.EnvironmentCode, res.Engine, res.Reachable, res.LatencyMs)
 	}
 	if res.Reachable && res.Capabilities != nil && detail.Instance != nil {
 		_ = s.store.UpdateInstanceCapabilities(ctx, detail.Instance.ID, res.Capabilities)
@@ -1061,7 +1077,18 @@ func (s *Service) Execute(ctx context.Context, req types.ExecRequest) (types.Exe
 		(canPreflightWrite && eff.SafetyTier != types.SafetyTierYOLO && eff.RequireApprovalOnWrite)
 	if req.Preflight || needAutoPreflight {
 		pfCtx, cancel := context.WithTimeout(ctx, time.Duration(minPositive(req.TimeoutSec, eff.ExecTimeoutSec))*time.Second)
-		conn, openErr := s.openDriverConn(pfCtx, detail, types.AccessReadOnly, true)
+		pfCredMode := types.AccessReadOnly
+		pfPreferReplica := true
+		pfBypassPool := false
+		// Non-mutating EXPLAIN on DML (INSERT/UPDATE/DELETE/MERGE) still checks table write privileges
+		// on PostgreSQL/MySQL/Oracle. Authenticate with RWCredential on primary while enforcing an
+		// engine-level read-only session (default_transaction_read_only=on / READ ONLY) and bypassing the pool.
+		if !cls.IsReadOnly && detail.RWCredential != nil && !(s.IsServerMode() && rbac.ShouldForceReadOnly(p, scope)) {
+			pfCredMode = types.AccessReadWrite
+			pfPreferReplica = false
+			pfBypassPool = true
+		}
+		conn, openErr := s.openDriverConnOpts(pfCtx, detail, pfCredMode, true, pfPreferReplica, pfBypassPool)
 		if openErr == nil {
 			pf, _ = driver.ExecuteWithCancelGuard(pfCtx, conn, func(cctx context.Context) (*types.PreflightReport, error) {
 				return conn.Preflight(cctx, req.Query, driver.PreflightOpts{})
@@ -1072,10 +1099,17 @@ func (s *Service) Execute(ctx context.Context, req types.ExecRequest) (types.Exe
 				preflightConn = conn
 			}
 		} else if req.Preflight {
+			s.metrics.RecordPreflight(detail.Target.Ref, detail.Target.EnvironmentCode, engine, "error")
+			s.logWarn("preflight connection failed", "target", detail.Target.Ref, "env", detail.Target.EnvironmentCode, "engine", engine, "error", openErr.Error())
 			cancel()
 			return types.ExecResponse{}, openErr
 		} else if cls.IsReadOnly {
 			preflightOpenErr = openErr
+		}
+		outcome, errDetail := classifyPreflightOutcome(pf, openErr)
+		s.metrics.RecordPreflight(detail.Target.Ref, detail.Target.EnvironmentCode, engine, outcome)
+		if outcome == "error" {
+			s.logWarn("preflight explain failed", "target", detail.Target.Ref, "env", detail.Target.EnvironmentCode, "engine", engine, "risk", string(cls.RiskLevel), "detail", errDetail)
 		}
 		cancel()
 	}
@@ -1162,6 +1196,7 @@ func (s *Service) Execute(ctx context.Context, req types.ExecRequest) (types.Exe
 		op.ErrorMessage = eval.DenyMessage
 		op.CompletedAtUTC = time.Now().UTC().Format(time.RFC3339Nano)
 		op, _ = s.store.UpdateOperation(ctx, actor, "operation.denied", op)
+		s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, op.ErrorCode)
 		s.broadcast(Event{Type: "operation_updated", Data: op})
 		resp := s.responseFromOperation(op, eval)
 		return resp, nil
@@ -1182,8 +1217,12 @@ func (s *Service) Execute(ctx context.Context, req types.ExecRequest) (types.Exe
 			op.ErrorMessage = "failed to submit approval: " + subErr.Error()
 			op.CompletedAtUTC = time.Now().UTC().Format(time.RFC3339Nano)
 			op, _ = s.store.UpdateOperation(ctx, actor, "operation.failed", op)
+			s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, op.ErrorCode)
+			s.logError("approval submission failed", "operation_id", op.ID, "target", op.TargetRef, "env", op.EnvironmentCode, "provider", providerName, "error", subErr.Error())
 			return s.responseFromOperation(op, eval), nil
 		}
+		s.metrics.RecordApproval(op.TargetRef, op.EnvironmentCode, "created")
+		s.logInfo("approval requested", "approval_id", app.ID, "operation_id", op.ID, "target", op.TargetRef, "env", op.EnvironmentCode, "risk", string(op.RiskLevel), "expires_at", app.ExpiresAtUTC)
 		op.Status = types.OpWaitingApproval
 		op.ApprovalID = app.ID
 		op, _ = s.store.UpdateOperation(ctx, actor, "operation.waiting_approval", op)
@@ -1245,6 +1284,8 @@ func (s *Service) driveApprovalLifecycle(op types.Operation, detail types.Target
 	}
 	switch app.Status {
 	case types.ApprovalApproved:
+		s.metrics.RecordApproval(op.TargetRef, op.EnvironmentCode, "approved")
+		s.logInfo("approval approved", "approval_id", approvalID, "operation_id", op.ID, "target", op.TargetRef, "reviewer", app.Reviewer)
 		if s.IsServerMode() {
 			claimed, claimErr := s.store.TryClaimWaitingOperation(s.rootCtx, op.ID, s.nodeID, 45*time.Second)
 			if claimErr != nil || !claimed {
@@ -1256,32 +1297,40 @@ func (s *Service) driveApprovalLifecycle(op types.Operation, detail types.Target
 		resp.ReviewerNote = app.ReviewerNote
 		s.notifyOpWaiter(op.ID, resp)
 	case types.ApprovalRejected:
+		s.metrics.RecordApproval(op.TargetRef, op.EnvironmentCode, "rejected")
 		op.Status = types.OpRejected
 		op.ErrorCode = types.ErrCodeApprovalRejected
 		op.ErrorMessage = "Execution was rejected by human reviewer."
 		op.Retryable = false
 		op.CompletedAtUTC = time.Now().UTC().Format(time.RFC3339Nano)
 		op, _ = s.store.UpdateOperation(s.rootCtx, app.Reviewer, "operation.rejected", op)
+		s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, op.ErrorCode)
+		s.logInfo("approval rejected", "approval_id", approvalID, "operation_id", op.ID, "target", op.TargetRef, "reviewer", app.Reviewer)
 		s.broadcast(Event{Type: "operation_updated", Data: op})
 		resp := s.responseFromOperation(op, eval)
 		resp.Reviewer = app.Reviewer
 		resp.ReviewerNote = app.ReviewerNote
 		s.notifyOpWaiter(op.ID, resp)
 	case types.ApprovalExpired:
+		s.metrics.RecordApproval(op.TargetRef, op.EnvironmentCode, "expired")
 		op.Status = types.OpExpired
 		op.ErrorCode = types.ErrCodeApprovalTimeout
 		op.ErrorMessage = "Approval timed out before a human responded."
 		op.Retryable = true
 		op.CompletedAtUTC = time.Now().UTC().Format(time.RFC3339Nano)
 		op, _ = s.store.UpdateOperation(s.rootCtx, "system", "operation.expired", op)
+		s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, op.ErrorCode)
+		s.logWarn("approval expired", "approval_id", approvalID, "operation_id", op.ID, "target", op.TargetRef, "env", op.EnvironmentCode)
 		s.broadcast(Event{Type: "operation_updated", Data: op})
 		s.notifyOpWaiter(op.ID, s.responseFromOperation(op, eval))
 	case types.ApprovalCancelled:
+		s.metrics.RecordApproval(op.TargetRef, op.EnvironmentCode, "cancelled")
 		op.Status = types.OpCancelled
 		op.ErrorCode = types.ErrCodePolicyDenied
 		op.ErrorMessage = "Operation was cancelled."
 		op.CompletedAtUTC = time.Now().UTC().Format(time.RFC3339Nano)
 		op, _ = s.store.UpdateOperation(s.rootCtx, app.Reviewer, "operation.cancelled", op)
+		s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, op.ErrorCode)
 		s.broadcast(Event{Type: "operation_updated", Data: op})
 		s.notifyOpWaiter(op.ID, s.responseFromOperation(op, eval))
 	}
@@ -1342,6 +1391,8 @@ func (s *Service) runExecutionWithConn(parentCtx context.Context, op types.Opera
 		op.Retryable = op.Classification.IsReadOnly
 		op.CompletedAtUTC = time.Now().UTC().Format(time.RFC3339Nano)
 		op, _ = s.store.UpdateOperation(context.Background(), op.Actor, "operation.failed", op)
+		s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, op.ErrorCode)
+		s.logWarn("operation connection failed", "operation_id", op.ID, "target", op.TargetRef, "env", op.EnvironmentCode, "engine", op.Engine, "error", err.Error())
 		s.broadcast(Event{Type: "operation_updated", Data: op})
 		return s.responseFromOperation(op, eval)
 	}
@@ -1374,6 +1425,8 @@ func (s *Service) runExecutionWithConn(parentCtx context.Context, op types.Opera
 			op.Retryable = false
 		}
 		op, _ = s.store.UpdateOperation(context.Background(), op.Actor, "operation."+string(op.Status), op)
+		s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, op.ErrorCode)
+		s.logWarn("operation execution failed", "operation_id", op.ID, "target", op.TargetRef, "env", op.EnvironmentCode, "engine", op.Engine, "status", string(op.Status), "error_code", op.ErrorCode, "error", op.ErrorMessage)
 		s.broadcast(Event{Type: "operation_updated", Data: op})
 		return s.responseFromOperation(op, eval)
 	}
@@ -1388,6 +1441,7 @@ func (s *Service) runExecutionWithConn(parentCtx context.Context, op types.Opera
 	op.OwnerNodeID = ""
 	op.LeaseExpiresAtUTC = ""
 	op, _ = s.store.UpdateOperation(context.Background(), op.Actor, "operation.succeeded", op)
+	s.metrics.RecordOperation(op.TargetRef, op.EnvironmentCode, op.Engine, op.RiskLevel, op.Status, "")
 	_ = s.slots.PutResult(context.Background(), op.ID, res)
 	s.broadcast(Event{Type: "operation_updated", Data: op})
 

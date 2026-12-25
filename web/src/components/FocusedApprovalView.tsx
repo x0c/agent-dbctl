@@ -1,5 +1,5 @@
 import { Button, Notice, Panel, toast } from '@x0c/ui'
-import { ArrowUpRight, Languages } from 'lucide-react'
+import { ArrowUpRight } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   api,
@@ -29,7 +29,7 @@ export function FocusedApprovalView({
   canToggleFreeze?: boolean
   approvalOnly?: boolean
 }) {
-  const { locale, setLocale, t } = useI18n()
+  const { t } = useI18n()
   const [approval, setApproval] = useState<ApprovalRecord | null>(null)
   const [note, setNote] = useState('')
   const [loading, setLoading] = useState(true)
@@ -94,9 +94,9 @@ export function FocusedApprovalView({
 
   if (loading && !approval) {
     return (
-      <div className="flex h-svh w-full flex-col bg-background p-6 text-foreground" aria-busy="true">
-        <div className="h-5 w-64 rounded bg-muted/60" />
-        <div className="mt-2 h-4 w-96 max-w-full rounded bg-muted/50" />
+      <div className="flex h-dvh w-full flex-col bg-background p-5 text-foreground" aria-busy="true">
+        <div className="h-5 w-52 rounded bg-muted/60" />
+        <div className="mt-2 h-4 w-80 max-w-full rounded bg-muted/50" />
         <div className="mt-4 flex-1 rounded-lg border border-border/60 bg-muted/25" />
       </div>
     )
@@ -104,24 +104,24 @@ export function FocusedApprovalView({
 
   if ((error && !approval) || !approval) {
     return (
-      <div className="flex min-h-svh items-center justify-center bg-background p-6 text-foreground">
+      <div className="flex min-h-dvh items-center justify-center bg-background p-6 text-foreground">
         <Panel flush className="mb-0 w-full max-w-md">
           <div className="space-y-4 p-6">
-          {error ? (
-            <Notice tone="error">{error}</Notice>
-          ) : (
-            <div className="text-sm text-muted-foreground">{t('approvals.focused.notFound')}</div>
-          )}
-          <div className="flex items-center gap-2">
-            {error && (
-              <Button type="button" size="sm" onClick={() => void load()}>
-                {t('common.retry')}
-              </Button>
+            {error ? (
+              <Notice tone="error">{error}</Notice>
+            ) : (
+              <div className="text-sm text-muted-foreground">{t('approvals.focused.notFound')}</div>
             )}
-            <Button type="button" size="sm" variant="outline" onClick={onOpenConsole}>
-              {approvalOnly ? t('approvals.focused.backToQueue') : t('device.backToConsole')}
-            </Button>
-          </div>
+            <div className="flex items-center gap-2">
+              {error && (
+                <Button type="button" size="sm" onClick={() => void load()}>
+                  {t('common.retry')}
+                </Button>
+              )}
+              <Button type="button" size="sm" variant="outline" onClick={onOpenConsole}>
+                {approvalOnly ? t('approvals.focused.backToQueue') : t('device.backToConsole')}
+              </Button>
+            </div>
           </div>
         </Panel>
       </div>
@@ -129,9 +129,9 @@ export function FocusedApprovalView({
   }
 
   return (
-    <div className="flex h-svh w-full flex-col overflow-hidden bg-background text-foreground">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
       {globalSecurity?.prod_read_only_freeze && (
-        <div className="shrink-0 border-b border-border px-5 py-2">
+        <div className="shrink-0 border-b border-border px-4 py-2 sm:px-5">
           <Notice tone="warning">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span>{t('approvals.freezeBanner')}</span>
@@ -154,30 +154,14 @@ export function FocusedApprovalView({
         onDecision={handleDecision}
         fullViewport
         headerActions={
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              className="cursor-pointer rounded p-1 text-muted-foreground/70 transition-colors hover:bg-muted/60 hover:text-foreground"
-              title={t('common.langToggleTitle')}
-              aria-label={t('common.langToggleTitle')}
-              onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
-            >
-              <Languages className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-1 text-xs text-muted-foreground/75 transition-colors hover:bg-muted/60 hover:text-foreground"
-              onClick={onOpenConsole}
-            >
-              <span>{approvalOnly ? t('approvals.focused.backToQueue') : t('approvals.focused.openConsole')}</span>
-              <ArrowUpRight className="size-3" />
-            </button>
-          </div>
-        }
-        footerExtra={
-          <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={onOpenConsole}>
-            {approvalOnly ? t('approvals.focused.backToQueue') : t('device.backToConsole')}
-          </Button>
+          <button
+            type="button"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+            onClick={onOpenConsole}
+          >
+            <span>{approvalOnly ? t('approvals.focused.backToQueue') : t('approvals.focused.openConsole')}</span>
+            <ArrowUpRight className="size-3" />
+          </button>
         }
       />
     </div>

@@ -94,6 +94,12 @@ func TestRedactQueryAcrossEngines(t *testing.T) {
 			mustHave: []string{`"user's_col"`, "'***'"},
 			mustNot:  []string{"tok_live_123"},
 		},
+		{
+			name:     "postgres_like_escape_backslash_with_following_literal",
+			input:    `SELECT table_name FROM information_schema.tables WHERE table_name NOT LIKE '%\_p\_%' ESCAPE '\' AND table_schema = 'secret_schema' ORDER BY 1`,
+			mustHave: []string{`LIKE '***' ESCAPE '***' AND table_schema = '***' ORDER BY 1`},
+			mustNot:  []string{"secret_schema", "%\\_p\\_%"},
+		},
 	}
 
 	for _, tc := range cases {

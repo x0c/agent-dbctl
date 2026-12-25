@@ -225,7 +225,17 @@ export function ApprovalsTab({
                       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                         <span className="min-w-0 truncate">{preview}</span>
                         {app.status !== 'pending' && (
-                          <span className="shrink-0 font-mono text-[11px]">{app.status}</span>
+                          <span className="shrink-0 text-[11px]">
+                            {app.status === 'approved'
+                              ? t('approvals.status.approved')
+                              : app.status === 'rejected'
+                                ? t('approvals.status.rejected')
+                                : app.status === 'expired'
+                                  ? t('approvals.status.expired')
+                                  : app.status === 'cancelled'
+                                    ? t('approvals.status.cancelled')
+                                    : app.status}
+                          </span>
                         )}
                       </div>
                     </button>

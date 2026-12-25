@@ -1,5 +1,4 @@
 import {
-  Badge,
   Dialog,
   DialogContent,
   DialogTitle,
@@ -14,7 +13,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Crosshair,
   ShieldAlert,
   X,
@@ -23,7 +21,6 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { type ApprovalRecord, type DisplayCatalog } from '../api'
 import { resolveDisplayItem } from '../lib/catalog'
 import { useI18n, type TranslationKey } from '../lib/i18n'
-import { MetaBadge } from './MetaBadge'
 import { QueryReviewViewer } from './QueryReviewViewer'
 
 const KNOWN_TRIGGER_KEYS: Record<string, TranslationKey> = {
@@ -39,11 +36,57 @@ const KNOWN_TRIGGER_KEYS: Record<string, TranslationKey> = {
   recursive_cte: 'approvals.trigger.recursive_cte',
 }
 
-const RISK_REDUNDANT_TRIGGERS: Record<string, string> = {
-  write: 'write_operation',
-  ddl: 'ddl_operation',
-  admin: 'admin_operation',
-  high_cost_read: 'high_cost_read',
+const NON_SQL_ENGINES = new Set(['mongodb', 'mongo', 'redis', 'valkey', 'elasticsearch', 'opensearch', 'easysearch'])
+
+const STATUS_LABEL_KEYS: Record<string, TranslationKey> = {
+  pending: 'approvals.status.pending',
+  approved: 'approvals.status.approved',
+  rejected: 'approvals.status.rejected',
+  expired: 'approvals.status.expired',
+  cancelled: 'approvals.status.cancelled',
+}
+
+function formatReviewer(raw: string | undefined, systemLabel: string): string {
+  const s = (raw ?? '').trim()
+  if (!s || s === 'system') return systemLabel
+  if (s.startsWith('user:')) return s.slice('user:'.length)
+  return s
+}
+
+function formatRemainingTime(
+  expiresAtUTC: string,
+  nowMs: number,
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string,
+): { label: string; urgent: boolean; expired: boolean } | null {
+  const expMs = Date.parse(expiresAtUTC)
+  if (!Number.isFinite(expMs)) return null
+  const diffSec = Math.floor((expMs - nowMs) / 1000)
+  if (diffSec <= 0) {
+    return { label: t('approvals.expired'), urgent: true, expired: true }
+  }
+  const m = Math.floor(diffSec / 60)
+  const s = diffSec % 60
+  const timeStr =
+    m > 0
+      ? t('approvals.durationMinSec', { m, s })
+      : t('approvals.durationSec', { s })
+  return {
+    label: t('approvals.expiresIn', { time: timeStr }),
+    urgent: diffSec <= 60,
+    expired: false,
+  }
+}
+
+function statusToneClass(status: string): string {
+  switch (status) {
+    case 'approved':
+      return 'text-[var(--success)]'
+    case 'rejected':
+    case 'expired':
+      return 'text-[var(--destructive)]'
+    default:
+      return 'text-muted-foreground'
+  }
 }
 
 export function ApprovalReviewCard({
@@ -78,13 +121,28 @@ export function ApprovalReviewCard({
 }) {
   const { locale, t } = useI18n()
   const [fullscreenOpen, setFullscreenOpen] = useState(false)
-  const [planExpanded, setPlanExpanded] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [preflightOpen, setPreflightOpen] = useState(false)
   const [jumpTarget, setJumpTarget] = useState<{ fragment?: string; seq: number } | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
     setJumpTarget(null)
-    setPlanExpanded(false)
+    setDetailsOpen(false)
+    setPreflightOpen(false)
   }, [approval.id])
+
+  useEffect(() => {
+    if (approval.status !== 'pending') return
+    setNowMs(Date.now())
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [approval.id, approval.status, approval.expires_at_utc])
+
+  const envMeta = resolveDisplayItem(catalog.environments, approval.environment_code, locale)
+  const riskMeta = resolveDisplayItem(catalog.risk_levels, approval.risk_level, locale)
+  const fullEngineLabel = resolveDisplayItem(catalog.engines, approval.engine, locale).label
+  const showEngineInline = NON_SQL_ENGINES.has((approval.engine || '').toLowerCase())
 
   const formatTriggerReason = (raw: string): string => {
     const key = KNOWN_TRIGGER_KEYS[raw]
@@ -98,23 +156,15 @@ export function ApprovalReviewCard({
     return raw
   }
 
-  const actionableTriggers = useMemo(() => {
-    const matchedRuleNames = new Set((approval.matched_rules ?? []).map((r) => r.rule_name))
-    const redundantForRisk = RISK_REDUNDANT_TRIGGERS[approval.risk_level]
-    return (approval.trigger_reasons ?? []).filter((r) => {
-      if (r === redundantForRisk) return false
-      if (r.startsWith('pattern_rule:') && matchedRuleNames.has(r.slice('pattern_rule:'.length))) {
-        return false
-      }
-      if (
-        r.startsWith('pattern_high_cost:') &&
-        matchedRuleNames.has(r.slice('pattern_high_cost:'.length))
-      ) {
-        return false
-      }
-      return true
-    })
-  }, [approval])
+  const triggerLabels = useMemo(
+    () => (approval.trigger_reasons ?? []).map(formatTriggerReason),
+    [approval.trigger_reasons, locale],
+  )
+
+  const countdown = useMemo(
+    () => (approval.status === 'pending' ? formatRemainingTime(approval.expires_at_utc, nowMs, t) : null),
+    [approval.status, approval.expires_at_utc, nowMs, t],
+  )
 
   const highlightFragments = useMemo(
     () =>
@@ -129,157 +179,161 @@ export function ApprovalReviewCard({
     setFullscreenOpen(false)
   }
 
-  const resolvedTimestamp =
-    approval.status !== 'pending' ? (
-      <div className="flex items-center gap-1.5 font-mono text-xs text-muted-foreground tabular-nums">
-        <Clock className="size-3.5" />
-        {fmtDateTime(approval.resolved_at_utc || approval.created_at_utc)}
+  const renderMetaLine = () => (
+    <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
+          <span
+            className="size-1.5 shrink-0 rounded-full"
+            style={{ backgroundColor: envMeta.color }}
+            aria-hidden="true"
+          />
+          <span>{envMeta.label}</span>
+        </span>
+        <span className="text-border" aria-hidden="true">·</span>
+        <span className="font-medium" style={{ color: riskMeta.color }}>
+          {riskMeta.label}
+        </span>
+        {showEngineInline && (
+          <>
+            <span className="text-border" aria-hidden="true">·</span>
+            <span className="font-mono">{fullEngineLabel}</span>
+          </>
+        )}
+        {countdown && (
+          <>
+            <span className="text-border" aria-hidden="true">·</span>
+            <span
+              className={`font-mono tabular-nums ${
+                countdown.urgent ? 'font-medium text-[var(--warning)]' : 'text-muted-foreground'
+              }`}
+            >
+              {countdown.label}
+            </span>
+          </>
+        )}
       </div>
-    ) : null
+      <button
+        type="button"
+        onClick={() => setDetailsOpen((v) => !v)}
+        aria-expanded={detailsOpen}
+        className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+      >
+        <span>{t('approvals.preflightDetails')}</span>
+        <ChevronDown
+          className={`size-3 transition-transform ${detailsOpen ? 'rotate-180' : ''}`}
+        />
+      </button>
+    </div>
+  )
+
+  const renderRequestDetailsDrawer = () => {
+    if (!detailsOpen) return null
+    return (
+      <div className="mt-2.5 grid grid-cols-1 gap-x-4 gap-y-1.5 rounded-md border border-border/70 bg-muted/20 px-3 py-2 text-xs sm:grid-cols-2">
+        <div className="flex items-baseline gap-1.5">
+          <span className="shrink-0 text-muted-foreground">{t('approvals.actor')}:</span>
+          <span className="min-w-0 truncate font-mono text-foreground/85" title={approval.actor}>
+            {approval.actor}
+          </span>
+        </div>
+        <div className="flex items-baseline gap-1.5">
+          <span className="shrink-0 text-muted-foreground">{t('catalog.col.engine')}:</span>
+          <span className="font-mono text-foreground/85">{fullEngineLabel}</span>
+        </div>
+        {approval.workspace_cwd && (
+          <div className="flex items-baseline gap-1.5 sm:col-span-2">
+            <span className="shrink-0 text-muted-foreground">{t('approvals.workspace')}:</span>
+            <span className="min-w-0 truncate font-mono text-foreground/85" title={approval.workspace_cwd}>
+              {approval.workspace_cwd.replace(/^\/Users\/[^/]+/, '~')}
+            </span>
+          </div>
+        )}
+        {triggerLabels.length > 0 && (
+          <div className="flex items-baseline gap-1.5 sm:col-span-2">
+            <span className="shrink-0 text-muted-foreground">{t('approvals.detailsToggle')}:</span>
+            <span className="text-foreground/85">{triggerLabels.join(' · ')}</span>
+          </div>
+        )}
+        <div className="flex items-baseline gap-1.5 sm:col-span-2">
+          <span className="shrink-0 text-muted-foreground">ID:</span>
+          <span className="min-w-0 truncate font-mono text-muted-foreground">{approval.id}</span>
+        </div>
+      </div>
+    )
+  }
 
   const renderPreflight = () => {
     const pf = approval.preflight
     if (!pf) return null
-    const hasWarnings = (pf.warnings?.length ?? 0) > 0
+    const warnings = pf.warnings ?? []
+    const hasWarnings = warnings.length > 0
     const hasPlan = Boolean(pf.plan_summary?.trim())
     const isNotable = pf.full_scan || pf.estimated_rows > 0 || hasWarnings
-    if (!isNotable && !hasPlan) return null
+    if (!isNotable) return null
+
+    const hasDetails = hasPlan || hasWarnings
+    const summaryParts: string[] = []
+    if (pf.full_scan) summaryParts.push(t('approvals.preflightFullScan'))
+    if (pf.estimated_rows > 0) {
+      summaryParts.push(t('approvals.preflightEstRows', { count: pf.estimated_rows.toLocaleString() }))
+    }
+    if (summaryParts.length === 0 && hasWarnings) {
+      summaryParts.push(t('approvals.preflightNotice'))
+    }
 
     return (
-      <div className="shrink-0 border-b border-border bg-muted/20 px-5 py-2.5 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-medium text-muted-foreground">
-              {t('approvals.preflightSummary', { format: pf.format || 'plan' })}
-            </span>
-            {pf.full_scan && (
-              <span className="inline-flex items-center gap-1 rounded border border-[var(--warning)]/40 bg-[var(--warning)]/12 px-2 py-0.5 font-medium text-[var(--warning)]">
-                <AlertTriangle className="size-3" />
-                {t('approvals.preflightFullScan')}
-              </span>
+      <div className="shrink-0 border-b border-border/80 bg-muted/15 px-4 py-2 text-xs sm:px-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+            {(pf.full_scan || hasWarnings) && (
+              <AlertTriangle className="size-3.5 shrink-0 text-[var(--warning)]" />
             )}
-            {pf.estimated_rows > 0 && (
-              <span className="font-mono text-muted-foreground tabular-nums">
-                {t('approvals.preflightEstRows', {
-                  count: pf.estimated_rows.toLocaleString(),
-                })}
-              </span>
-            )}
+            <span className="truncate">{summaryParts.join(' · ')}</span>
           </div>
-          {hasPlan && (
+          {hasDetails && (
             <button
               type="button"
-              onClick={() => setPlanExpanded((v) => !v)}
-              className="inline-flex cursor-pointer items-center gap-1 font-medium text-muted-foreground hover:text-foreground"
+              onClick={() => setPreflightOpen((v) => !v)}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-muted-foreground hover:text-foreground"
             >
-              <span>{t('approvals.preflightPlanToggle')}</span>
+              <span>{t('approvals.preflightDetails')}</span>
               <ChevronDown
-                className={`size-3.5 transition-transform ${planExpanded ? 'rotate-180' : ''}`}
+                className={`size-3.5 transition-transform ${preflightOpen ? 'rotate-180' : ''}`}
               />
             </button>
           )}
         </div>
 
-        {hasWarnings && (
-          <div className="mt-1.5 space-y-1 text-[var(--warning)]">
-            {pf.warnings!.map((w, i) => (
-              <div key={i}>{w}</div>
-            ))}
-          </div>
-        )}
-
-        {hasPlan && planExpanded && (
-          <pre className="mt-2 max-h-40 overflow-auto rounded border border-border bg-background p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap">
-            {pf.plan_summary}
-          </pre>
-        )}
-      </div>
-    )
-  }
-
-  const renderDecisionBar = () => {
-    if (approval.status === 'pending') {
-      return (
-        <div
-          className={
-            fullViewport
-              ? 'shrink-0 border-t border-border bg-card px-5 py-3'
-              : 'sticky bottom-0 z-10 rounded-b-lg border-t border-border bg-card/95 px-5 py-3 backdrop-blur-xs'
-          }
-        >
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <Input
-              aria-label={t('approvals.noteLabel')}
-              placeholder={t('approvals.notePlaceholder')}
-              value={note}
-              onChange={(e) => onNoteChange(e.target.value)}
-              className="h-9 flex-1 text-sm"
-            />
-            <div className="flex shrink-0 items-center justify-end gap-2">
-              <LoadingButton
-                variant="outline"
-                pending={submitting}
-                onClick={() => void handleAction(false)}
-                className="border-[var(--destructive)]/35 text-[var(--destructive)] hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)]"
-              >
-                <X className="size-4" />
-                {t('approvals.reject')}
-              </LoadingButton>
-              <LoadingButton
-                pending={submitting}
-                onClick={() => void handleAction(true)}
-              >
-                <Check className="size-4" />
-                {t('approvals.approveExecute')}
-              </LoadingButton>
-            </div>
-          </div>
-        </div>
-      )
-    }
-
-    return (
-      <div
-        className={
-          fullViewport
-            ? 'shrink-0 border-t border-border bg-muted/25 px-5 py-3 text-xs'
-            : 'rounded-b-lg border-t border-border bg-muted/25 px-5 py-3 text-xs'
-        }
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <div className="font-medium">
-              {t('approvals.decisionLabel')}:{' '}
-              <span className="font-mono uppercase">{approval.status}</span>{' '}
-              {t('approvals.decisionBy')}{' '}
-              <span className="font-mono">{approval.reviewer || 'system'}</span>
-            </div>
-            {approval.reviewer_note && (
-              <span className="text-muted-foreground">
-                {t('approvals.reviewerNote', { note: approval.reviewer_note })}
-              </span>
+        {preflightOpen && (
+          <div className="mt-2 space-y-1.5">
+            {hasWarnings && (
+              <div className="rounded border border-border bg-background/80 p-2 font-mono text-[11px] leading-relaxed text-[var(--warning)] break-words">
+                {warnings.map((w, i) => (
+                  <div key={i}>{w}</div>
+                ))}
+              </div>
+            )}
+            {hasPlan && (
+              <pre className="max-h-36 overflow-auto rounded border border-border bg-background/80 p-2 font-mono text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap">
+                {pf.plan_summary}
+              </pre>
             )}
           </div>
-          <div className="flex items-center gap-3">
-            <span className="font-mono text-muted-foreground">
-              {fmtDateTime(approval.resolved_at_utc || approval.created_at_utc)}
-            </span>
-            {footerExtra}
-          </div>
-        </div>
+        )}
       </div>
     )
   }
 
   const matchedRulesSection = (approval.matched_rules ?? []).length > 0 && (
-    <div className="shrink-0 divide-y divide-border/60 border-b border-border border-l-2 border-l-[var(--warning)] bg-[var(--warning)]/[0.07]">
+    <div className="shrink-0 divide-y divide-border/60 border-b border-border/80 bg-[var(--warning)]/[0.06]">
       {approval.matched_rules!.map((mr) => (
         <div
           key={`${mr.rule_id}-${mr.rule_name}`}
-          className="flex flex-wrap items-start justify-between gap-2 px-5 py-2.5 text-xs"
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs sm:px-5"
         >
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 font-semibold text-foreground">
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
               <ShieldAlert className="size-3.5 shrink-0 text-[var(--warning)]" />
               <span>{mr.confirm_title || mr.rule_name}</span>
             </div>
@@ -296,11 +350,11 @@ export function ApprovalReviewCard({
                   seq: (prev?.seq ?? 0) + 1,
                 }))
               }
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--warning)]/40 bg-background px-2 py-0.5 font-mono text-[11px] text-foreground hover:bg-muted"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-foreground hover:bg-muted"
               title={t('approvals.locateFragment')}
             >
               <Crosshair className="size-3 text-[var(--warning)]" />
-              <span className="max-w-[180px] truncate">{mr.matched_fragment}</span>
+              <span className="max-w-[160px] truncate">{mr.matched_fragment}</span>
             </button>
           )}
         </div>
@@ -308,35 +362,98 @@ export function ApprovalReviewCard({
     </div>
   )
 
+  const renderDecisionBar = () => {
+    if (approval.status === 'pending') {
+      return (
+        <div
+          className={
+            fullViewport
+              ? 'shrink-0 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-5'
+              : 'sticky bottom-0 z-10 rounded-b-lg border-t border-border bg-card/95 px-4 py-3 backdrop-blur-xs sm:px-5'
+          }
+        >
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+            <Input
+              aria-label={t('approvals.noteLabel')}
+              placeholder={t('approvals.noteShortPlaceholder')}
+              value={note}
+              onChange={(e) => onNoteChange(e.target.value)}
+              className="h-9 flex-1 text-sm"
+            />
+            <div className="grid shrink-0 grid-cols-2 gap-2 sm:flex sm:items-center">
+              <LoadingButton
+                variant="outline"
+                pending={submitting}
+                disabled={Boolean(countdown?.expired)}
+                onClick={() => void handleAction(false)}
+                className="border-[var(--destructive)]/35 text-[var(--destructive)] hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)]"
+              >
+                <X className="size-4" />
+                {t('approvals.reject')}
+              </LoadingButton>
+              <LoadingButton
+                pending={submitting}
+                disabled={Boolean(countdown?.expired)}
+                onClick={() => void handleAction(true)}
+              >
+                <Check className="size-4" />
+                {t('approvals.approveExecute')}
+              </LoadingButton>
+            </div>
+          </div>
+        </div>
+      )
+    }
+
+    const statusKey = STATUS_LABEL_KEYS[approval.status]
+    const statusLabel = statusKey ? t(statusKey) : approval.status
+    const reviewer = formatReviewer(approval.reviewer, t('approvals.systemActor'))
+    const when = fmtDateTime(approval.resolved_at_utc || approval.created_at_utc)
+
+    return (
+      <div
+        className={
+          fullViewport
+            ? 'shrink-0 border-t border-border bg-card/60 px-4 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] text-xs sm:px-5'
+            : 'rounded-b-lg border-t border-border bg-muted/20 px-4 py-2.5 text-xs sm:px-5'
+        }
+      >
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className={`font-medium ${statusToneClass(approval.status)}`}>{statusLabel}</span>
+            <span className="text-border" aria-hidden="true">·</span>
+            <span className="truncate font-mono text-muted-foreground">{reviewer}</span>
+            <span className="text-border" aria-hidden="true">·</span>
+            <span className="font-mono text-muted-foreground tabular-nums">{when}</span>
+          </div>
+          {footerExtra}
+        </div>
+        {approval.reviewer_note && (
+          <div className="mt-1 text-muted-foreground">
+            {t('approvals.reviewerNote', { note: approval.reviewer_note })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   if (fullViewport) {
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-        {/* Clean full-viewport header matching the expanded review dialog */}
-        <div className="shrink-0 border-b border-border bg-card px-5 py-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-base font-semibold tracking-tight text-foreground">
-                {approval.target_ref}
-              </span>
-              <MetaBadge items={catalog.environments} code={approval.environment_code} />
-              <MetaBadge items={catalog.risk_levels} code={approval.risk_level} />
-              <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                {resolveDisplayItem(catalog.engines, approval.engine, locale).label}
-              </span>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              {resolvedTimestamp}
-              {headerActions}
-            </div>
+        <div className="shrink-0 border-b border-border bg-card/50 px-4 py-3 sm:px-5">
+          <div className="flex items-center justify-between gap-3">
+            <span className="min-w-0 truncate font-mono text-[15px] font-semibold tracking-tight text-foreground">
+              {approval.target_ref}
+            </span>
+            {headerActions}
           </div>
+          {renderMetaLine()}
           {approval.reason && (
-            <div
-              className="mt-1.5 truncate text-sm text-muted-foreground"
-              title={approval.reason}
-            >
+            <p className="mt-2 text-sm leading-relaxed text-foreground/90 break-words">
               {approval.reason}
-            </div>
+            </p>
           )}
+          {renderRequestDetailsDrawer()}
         </div>
 
         {matchedRulesSection}
@@ -358,97 +475,51 @@ export function ApprovalReviewCard({
   return (
     <>
       <Panel flush className="mb-0 overflow-x-clip overflow-y-visible">
-        {/* Target, Status & Context Header */}
-        <div className="rounded-t-lg border-b border-border px-5 py-4">
-          <div className="flex flex-wrap items-start justify-between gap-2 sm:flex-nowrap">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-              <span className="font-mono text-base font-semibold tracking-tight text-foreground">
+        <div className="rounded-t-lg border-b border-border px-4 py-3.5 sm:px-5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-mono text-[15px] font-semibold tracking-tight text-foreground">
                 {approval.target_ref}
-              </span>
-              <MetaBadge items={catalog.environments} code={approval.environment_code} />
-              <MetaBadge items={catalog.risk_levels} code={approval.risk_level} />
-              <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                {resolveDisplayItem(catalog.engines, approval.engine, locale).label}
-              </span>
+              </div>
+              {renderMetaLine()}
             </div>
 
-            <div className="flex shrink-0 items-center gap-2 pt-0.5">
-              {pager && pager.total > 1 && (
-                <div className="flex items-center gap-1 rounded-md border border-border bg-muted/30 px-1 py-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={pager.onPrev}
-                    aria-label={t('approvals.prevItem')}
-                    className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <ChevronLeft className="size-3.5" />
-                  </button>
-                  <span className="px-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-                    {pager.current}/{pager.total}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={pager.onNext}
-                    aria-label={t('approvals.nextItem')}
-                    className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <ChevronRight className="size-3.5" />
-                  </button>
-                </div>
-              )}
-              {resolvedTimestamp}
-            </div>
-          </div>
-
-          {/* Reason */}
-          <div className="mt-2.5 text-sm">
-            {approval.reason ? (
-              <span className="text-foreground">{approval.reason}</span>
-            ) : (
-              <span className="text-muted-foreground">{t('approvals.noReason')}</span>
-            )}
-          </div>
-
-          {/* Quiet inline context metadata */}
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-            <span>
-              {t('approvals.actor')}:{' '}
-              <span className="font-mono text-foreground/85">{approval.actor}</span>
-            </span>
-            {approval.system_slug &&
-              !approval.target_ref.startsWith(`${approval.system_slug}/`) && (
-                <span>
-                  {t('approvals.systemLabel')}:{' '}
-                  <span className="font-mono">{approval.system_slug}</span>
+            {pager && pager.total > 1 && (
+              <div className="flex shrink-0 items-center gap-1 rounded-md border border-border bg-muted/30 px-1 py-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={pager.onPrev}
+                  aria-label={t('approvals.prevItem')}
+                  className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <ChevronLeft className="size-3.5" />
+                </button>
+                <span className="px-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {pager.current}/{pager.total}
                 </span>
-              )}
-            {approval.workspace_cwd && (
-              <span className="truncate font-mono" title={approval.workspace_cwd}>
-                {approval.workspace_cwd.replace(/^\/Users\/[^/]+/, '~')}
-              </span>
+                <button
+                  type="button"
+                  onClick={pager.onNext}
+                  aria-label={t('approvals.nextItem')}
+                  className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <ChevronRight className="size-3.5" />
+                </button>
+              </div>
             )}
-            {approval.provider && approval.provider !== 'local-web' && (
-              <span className="font-mono">{approval.provider}</span>
-            )}
-            <span className="font-mono text-muted-foreground/70">{approval.id}</span>
           </div>
 
-          {actionableTriggers.length > 0 && (
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-              {actionableTriggers.map((r) => (
-                <Badge key={r} variant="outline" className="text-[11px] font-normal">
-                  <ShieldAlert className="mr-1 size-3 text-[var(--warning)]" />
-                  {formatTriggerReason(r)}
-                </Badge>
-              ))}
-            </div>
+          {approval.reason && (
+            <p className="mt-2 text-sm leading-relaxed text-foreground/90 break-words">
+              {approval.reason}
+            </p>
           )}
+          {renderRequestDetailsDrawer()}
         </div>
 
         {matchedRulesSection}
         {renderPreflight()}
 
-        {/* Large SQL / Query Review Workbench */}
         <QueryReviewViewer
           queryText={approval.query_text}
           engine={approval.engine}
@@ -458,34 +529,20 @@ export function ApprovalReviewCard({
           viewportClassName={viewportClassName}
         />
 
-        {/* Sticky Decision Footer */}
         {renderDecisionBar()}
       </Panel>
 
-      {/* Fullscreen Large-SQL Review Dialog */}
       <Dialog open={fullscreenOpen} onOpenChange={setFullscreenOpen}>
         <DialogContent className="flex h-[90vh] w-[min(96vw,1440px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(96vw,1440px)]">
           <div className="border-b border-border px-5 py-3.5 pr-12">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <DialogTitle className="font-mono text-base font-semibold tracking-tight">
-                  {approval.target_ref}
-                </DialogTitle>
-                <MetaBadge items={catalog.environments} code={approval.environment_code} />
-                <MetaBadge items={catalog.risk_levels} code={approval.risk_level} />
-                <span className="rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                  {resolveDisplayItem(catalog.engines, approval.engine, locale).label}
-                </span>
-              </div>
-              {resolvedTimestamp}
-            </div>
+            <DialogTitle className="font-mono text-base font-semibold tracking-tight">
+              {approval.target_ref}
+            </DialogTitle>
+            {renderMetaLine()}
             {approval.reason && (
-              <div
-                className="mt-1.5 truncate text-sm text-muted-foreground"
-                title={approval.reason}
-              >
+              <p className="mt-2 text-sm leading-relaxed text-foreground/90 break-words">
                 {approval.reason}
-              </div>
+              </p>
             )}
           </div>
 

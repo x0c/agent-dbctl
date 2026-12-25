@@ -108,7 +108,7 @@ agent-dbctl exec --db <ref_or_alias> [--sql <stmt> | --file <path> | --stdin | <
                  [--reason <text>] [--dry-run | --preflight]
                  [--max-rows <n>] [--max-bytes <n>] [--timeout <dur>]
                  [--format auto|rows|objects] [--verbose]
-                 [--out <path> [--force]] [--wait=true|false]
+                 [--out <path> [--force]] [--wait=true|false] [--no-browser]
                  (flag aliases: --target/--source -> --db; --query/--cmd -> --sql; --limit -> --max-rows)
 
 agent-dbctl op status <operation_id> [--format auto|rows|objects] [--verbose] [--out <path> [--force]]
@@ -177,7 +177,7 @@ agent-dbctl skill print
 | `AGENT_DBCTL_SESSION` | Override daemon session name (use `dev-*` during development/testing) |
 | `AGENT_DBCTL_SECRET_BACKEND` | Override secret backend (`keychain` on macOS by default, `file` for isolated tests/headless hosts) |
 | `AGENT_DBCTL_WEB_PORT` | Pin local Web Console port (default random free loopback port) |
-| `AGENT_DBCTL_NO_BROWSER` | Set `1` to disable automatic browser opening on `local-web` approvals and `ui open` |
+| `AGENT_DBCTL_NO_BROWSER` | Set `1` to disable automatic browser opening on local or remote approval requests and `ui open` |
 | `AGENT_DBCTL_NO_DAEMON_SPAWN` | Set `1` to prevent CLI from auto-starting or auto-restarting the daemon |
 | `AGENT_DBCTL_NO_SKILL_SYNC` | Set `1`/`true` to disable silent companion `SKILL.md` installation on CLI startup |
 | `AGENT_DBCTL_SKILLS_AUTO` | Set `0`/`false` (equivalent to `AGENT_DBCTL_NO_SKILL_SYNC=1`) |
@@ -192,6 +192,7 @@ agent-dbctl skill print
 | `AGENT_DBCTL_STORE_DSN` | Database DSN for server storage when `storage.driver: postgres` |
 | `AGENT_DBCTL_MASTER_KEY` | Base64 or hex 32-byte KEK for server-side envelope-encrypted credential storage |
 | `AGENT_DBCTL_REDIS_URL` | Optional Redis connection URL for multi-replica `ResultSlot` and `EventBus` |
+| `AGENT_DBCTL_METRICS_LISTEN_ADDR` | Optional isolated internal listen address for Prometheus `/metrics` and `/healthz` in `serve` mode |
 
 ## 6. Remote Context Behavior
 
@@ -202,4 +203,4 @@ When targeting a remote context (`mode: remote`):
 1. **No Local Daemon Spawn**: `daemon start|stop|restart` return exit `2` (`invalid_usage` / `unsupported_in_remote_mode`), and `audit list|export` query `/rpc/v1/audit` directly without local SQLite fallback.
 2. **HTTPS Transport & Auth**: Non-loopback endpoints require `https://` and attach `Authorization: Bearer <token>` (from Keychain/`0600` credential store or `AGENT_DBCTL_TOKEN`), supporting custom CA and mTLS client certificates. `agent-dbctl logout` calls `POST /rpc/v1/auth/logout` best-effort to revoke the active interactive server token (`server_revoked: true|false`) before deleting local `ctx-token:<name>` storage.
 3. **Chunked Long-Poll Wait**: `op wait` uses bounded server-side wait intervals (`/rpc/v1/ops/{id}/wait?timeout=25s`) in a loop until terminal state or overall client timeout, avoiding reverse-proxy gateway timeouts.
-4. **Remote Web URL**: `ui open` and `--open-secret` use the server's configured `public_url` rather than `127.0.0.1` and never launch a browser on the server host.
+4. **Remote Web URL & Client Browser Auto-Open**: `ui open`, `--open-secret`, and remote `exec` approval requests use the server's configured `public_url` (or `approval_surface.public_url`) rather than `127.0.0.1` and never launch a browser on the server host. When `exec` returns `waiting_approval` from a remote context, the local CLI automatically opens the sanitized `approval_url` in the client's default browser unless `--no-browser`, `AGENT_DBCTL_NO_BROWSER=1`, or `CI=true` is set.

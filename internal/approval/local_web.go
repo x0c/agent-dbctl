@@ -60,6 +60,10 @@ func (p *LocalWebProvider) Submit(_ context.Context, req SubmissionRequest) (*Su
 		return nil, fmt.Errorf("local web UI server URL not initialized")
 	}
 	approvalURL := fmt.Sprintf("%s/approvals/%s?token=%s", base, req.ApprovalID, req.OneTimeToken)
+	if headless {
+		// Server mode enforces authenticated human Web sessions + CSRF rather than query tokens.
+		approvalURL = fmt.Sprintf("%s/approvals/%s", base, req.ApprovalID)
+	}
 	if p.onEvent != nil {
 		p.onEvent(req.ApprovalID)
 	}

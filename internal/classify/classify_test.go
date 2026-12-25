@@ -291,3 +291,47 @@ func TestClassifyNewDatabaseDialectsAndElasticsearch(t *testing.T) {
 		t.Fatalf("unexpected ExtractQueryContext for opensearch: %+v", ctxES)
 	}
 }
+
+func TestClassifyStandardSQLEscapeAndTransactions(t *testing.T) {
+	pgEscapeQuery := `
+SELECT table_schema, table_name
+FROM information_schema.tables
+WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+  AND table_name NOT LIKE '%\_p\_%' ESCAPE '\'
+ORDER BY table_schema, table_name
+LIMIT 100`
+	got := classify.Classify("postgres", pgEscapeQuery)
+	if got.RiskLevel != types.RiskSafeRead || !got.IsReadOnly {
+		t.Fatalf("postgres ESCAPE '\\' classified as (%s, ro=%v, flags=%v), want safe_read", got.RiskLevel, got.IsReadOnly, got.RiskFlags)
+	}
+
+	pgCStyleEscape := `SELECT id FROM notes WHERE body = E'it\'s ok' LIMIT 10`
+	gotE := classify.Classify("postgres", pgCStyleEscape)
+	if gotE.RiskLevel != types.RiskSafeRead || !gotE.IsReadOnly {
+		t.Fatalf("postgres E'...' classified as (%s, ro=%v, flags=%v), want safe_read", gotE.RiskLevel, gotE.IsReadOnly, gotE.RiskFlags)
+	}
+
+	mysqlBackslash := `SELECT id FROM notes WHERE body = 'it\'s ok' LIMIT 10`
+	gotMySQL := classify.Classify("mysql", mysqlBackslash)
+	if gotMySQL.RiskLevel != types.RiskSafeRead || !gotMySQL.IsReadOnly {
+		t.Fatalf("mysql \\' classified as (%s, ro=%v, flags=%v), want safe_read", gotMySQL.RiskLevel, gotMySQL.IsReadOnly, gotMySQL.RiskFlags)
+	}
+
+	txnDDL := `
+BEGIN;
+CREATE TEMP TABLE keep_fsm ON COMMIT DROP AS SELECT 1;
+TRUNCATE TABLE serving.fund_screen_metric;
+INSERT INTO serving.fund_screen_metric SELECT * FROM keep_fsm;
+DELETE FROM serving.release WHERE is_active = false;
+COMMIT;`
+	gotTxn := classify.Classify("postgres", txnDDL)
+	if gotTxn.RiskLevel != types.RiskDDL || gotTxn.IsReadOnly {
+		t.Fatalf("BEGIN..TRUNCATE..COMMIT classified as (%s, ro=%v, flags=%v), want ddl", gotTxn.RiskLevel, gotTxn.IsReadOnly, gotTxn.RiskFlags)
+	}
+
+	txnWrite := `START TRANSACTION; UPDATE orders SET status = 'done' WHERE id = 1; COMMIT;`
+	gotTxnW := classify.Classify("postgres", txnWrite)
+	if gotTxnW.RiskLevel != types.RiskWrite || gotTxnW.IsReadOnly {
+		t.Fatalf("START TRANSACTION..UPDATE..COMMIT classified as (%s, ro=%v, flags=%v), want write", gotTxnW.RiskLevel, gotTxnW.IsReadOnly, gotTxnW.RiskFlags)
+	}
+}

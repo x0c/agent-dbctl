@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -150,6 +151,8 @@ func NewServerService(ctx context.Context, paths config.Paths, srvCfg config.Ser
 			AllowedEnvPrefixes:  srvCfg.Secrets.AllowedEnvPrefixes,
 		},
 		oidcClient: oidcClient,
+		logger:     slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		metrics:    NewServerMetrics(version, commit),
 		identity: Identity{
 			Version:       version,
 			Commit:        commit,
@@ -180,6 +183,12 @@ func NewServerService(ctx context.Context, paths config.Paths, srvCfg config.Ser
 	lw.SetBaseURL(reviewBaseURL)
 	svc.localWeb = lw
 	appMgr.RegisterProvider(lw)
+	appMgr.SetNotifierObserver(func(channel, approvalID string, err error) {
+		svc.metrics.RecordNotification(channel, err)
+		if err != nil {
+			svc.logError("approval notification delivery failed", "channel", channel, "approval_id", approvalID, "error", err.Error())
+		}
+	})
 	_ = svc.RegisterWebhookProviderFromEnv()
 	if strings.TrimSpace(srvCfg.Notifications.NtfyURL) != "" {
 		var timeout time.Duration
@@ -275,6 +284,8 @@ type RemoteServer struct {
 	httpSrv         *http.Server
 	approvalLn      net.Listener
 	approvalHTTPSrv *http.Server
+	metricsLn       net.Listener
+	metricsHTTPSrv  *http.Server
 	shutdownCh      chan struct{}
 }
 
@@ -315,6 +326,22 @@ func StartRemoteServer(ctx context.Context, paths config.Paths, srvCfg config.Se
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 	}
+	if strings.TrimSpace(srvCfg.MetricsListenAddr) != "" {
+		mLn, err := net.Listen("tcp", srvCfg.MetricsListenAddr)
+		if err != nil {
+			if rs.approvalLn != nil {
+				_ = rs.approvalLn.Close()
+			}
+			_ = ln.Close()
+			svc.Shutdown()
+			return nil, fmt.Errorf("listen metrics %s: %w", srvCfg.MetricsListenAddr, err)
+		}
+		rs.metricsLn = mLn
+		rs.metricsHTTPSrv = &http.Server{
+			Handler:           NewMetricsHandler(svc),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+	}
 	return rs, nil
 }
 
@@ -325,9 +352,24 @@ func (s *RemoteServer) ApprovalAddr() string {
 	}
 	return s.approvalLn.Addr().String()
 }
+func (s *RemoteServer) MetricsAddr() string {
+	if s.metricsLn == nil {
+		return ""
+	}
+	return s.metricsLn.Addr().String()
+}
 func (s *RemoteServer) Service() *Service { return s.svc }
 
 func (s *RemoteServer) Run(ctx context.Context) error {
+	s.svc.logInfo("agent-dbctl server starting",
+		"version", s.svc.identity.Version,
+		"commit", s.svc.identity.Commit,
+		"listen_addr", s.Addr(),
+		"approval_listen_addr", s.ApprovalAddr(),
+		"metrics_listen_addr", s.MetricsAddr(),
+		"public_url", s.svc.identity.WebURL,
+	)
+
 	// Periodic lease reaper for multi-replica stale operation cleanup.
 	s.svc.wg.Add(1)
 	go func() {
@@ -339,12 +381,74 @@ func (s *RemoteServer) Run(ctx context.Context) error {
 			case <-s.svc.rootCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.svc.store.RecoverNodeOperations(s.svc.rootCtx, s.svc.nodeID, "system")
+				if rep, err := s.svc.store.RecoverNodeOperations(s.svc.rootCtx, s.svc.nodeID, "system"); err != nil {
+					s.svc.logWarn("lease recovery failed", "error", err.Error())
+				} else if rep.ExpiredApprovals > 0 || rep.InterruptedOps > 0 {
+					s.svc.logWarn("reaper reconciled stale records", "expired_approvals", rep.ExpiredApprovals, "interrupted_ops", rep.InterruptedOps)
+				}
 			}
 		}
 	}()
 
-	errCh := make(chan error, 2)
+	// Periodic active-target connectivity probe feeding agent_dbctl_target_probe_up.
+	probeInterval := 5 * time.Minute
+	if cfg := s.svc.ServerConfig(); cfg != nil && strings.TrimSpace(cfg.TargetProbeInterval) != "" {
+		if strings.TrimSpace(cfg.TargetProbeInterval) == "0" {
+			probeInterval = 0
+		} else if d, err := time.ParseDuration(cfg.TargetProbeInterval); err == nil {
+			probeInterval = d
+		}
+	}
+	if probeInterval > 0 && s.metricsLn != nil {
+		s.svc.wg.Add(1)
+		go func() {
+			defer s.svc.wg.Done()
+			runProbe := func() {
+				probeCtx, cancel := context.WithTimeout(s.svc.rootCtx, 45*time.Second)
+				defer cancel()
+				details, err := s.svc.BuildTargetDetails(probeCtx, "")
+				if err != nil {
+					s.svc.logWarn("background target probe list failed", "error", err.Error())
+					return
+				}
+				active := make([]types.TargetDetail, 0, len(details))
+				activeRefs := make(map[string]bool, len(details))
+				for _, d := range details {
+					if d.Target.Status == types.TargetActive {
+						active = append(active, d)
+						activeRefs[d.Target.Ref] = true
+					}
+				}
+				s.svc.metrics.PruneTargetProbes(activeRefs)
+				results := s.svc.PingTargets(probeCtx, active)
+				for _, r := range results {
+					if !r.Reachable {
+						s.svc.logWarn("active target unreachable", "target", r.TargetRef, "engine", r.Engine, "error", r.Error)
+					}
+				}
+			}
+			initTimer := time.NewTimer(10 * time.Second)
+			select {
+			case <-s.svc.rootCtx.Done():
+				initTimer.Stop()
+				return
+			case <-initTimer.C:
+				runProbe()
+			}
+			ticker := time.NewTicker(probeInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-s.svc.rootCtx.Done():
+					return
+				case <-ticker.C:
+					runProbe()
+				}
+			}
+		}()
+	}
+
+	errCh := make(chan error, 3)
 	go func() {
 		if err := s.httpSrv.Serve(s.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -353,6 +457,13 @@ func (s *RemoteServer) Run(ctx context.Context) error {
 	if s.approvalHTTPSrv != nil && s.approvalLn != nil {
 		go func() {
 			if err := s.approvalHTTPSrv.Serve(s.approvalLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+	if s.metricsHTTPSrv != nil && s.metricsLn != nil {
+		go func() {
+			if err := s.metricsHTTPSrv.Serve(s.metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
 		}()
@@ -369,8 +480,10 @@ func (s *RemoteServer) Run(ctx context.Context) error {
 	case <-s.shutdownCh:
 	case e := <-errCh:
 		runErr = e
+		s.svc.logError("http listener error", "error", e.Error())
 	}
 
+	s.svc.logInfo("agent-dbctl server shutting down")
 	s.svc.CancelBackground()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -380,6 +493,11 @@ func (s *RemoteServer) Run(ctx context.Context) error {
 	if s.approvalHTTPSrv != nil {
 		if err := s.approvalHTTPSrv.Shutdown(shutCtx); err != nil {
 			_ = s.approvalHTTPSrv.Close()
+		}
+	}
+	if s.metricsHTTPSrv != nil {
+		if err := s.metricsHTTPSrv.Shutdown(shutCtx); err != nil {
+			_ = s.metricsHTTPSrv.Close()
 		}
 	}
 	s.svc.Shutdown()
@@ -425,7 +543,7 @@ func NewRemoteServerHandler(svc *Service) http.Handler {
 	registerSurfaceAuthRoutes(mux, svc, surface)
 	registerServerAdminRoutes(mux, svc)
 	registerRPCRoutes(mux, svc, nil)
-	return serverSecurityMiddlewareForSurface(svc, surface, mux)
+	return observabilityMiddleware(svc, surface.kind, serverSecurityMiddlewareForSurface(svc, surface, mux))
 }
 
 // NewApprovalOnlyServerHandler mounts an isolated surface exposing strictly human approval UI and APIs.
@@ -575,7 +693,7 @@ func NewApprovalOnlyServerHandler(svc *Service) http.Handler {
 		spaHandler.ServeHTTP(w, r)
 	})
 
-	return serverSecurityMiddlewareForSurface(svc, surface, mux)
+	return observabilityMiddleware(svc, surface.kind, serverSecurityMiddlewareForSurface(svc, surface, mux))
 }
 
 func registerSurfaceAuthRoutes(mux *http.ServeMux, svc *Service, surface serverSurface) {

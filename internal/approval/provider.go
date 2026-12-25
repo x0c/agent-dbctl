@@ -57,12 +57,13 @@ type Manager struct {
 	providers map[string]Provider
 	notifiers []Notifier
 
-	mu       sync.Mutex
-	waiters  map[string]*waitEntry
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	stopped  bool
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	onNotify    func(channel, approvalID string, err error)
+	waiters     map[string]*waitEntry
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	stopped     bool
+	wg          sync.WaitGroup
 }
 
 // NewManager constructs an ApprovalManager backed by store.
@@ -90,6 +91,13 @@ func (m *Manager) RegisterNotifier(n Notifier) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.notifiers = append(m.notifiers, n)
+}
+
+// SetNotifierObserver installs an optional callback invoked after each async notifier delivery attempt.
+func (m *Manager) SetNotifierObserver(fn func(channel, approvalID string, err error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onNotify = fn
 }
 
 // ProviderNames returns registered provider names.
@@ -189,6 +197,7 @@ func (m *Manager) Submit(ctx context.Context, providerName string, op types.Oper
 
 	m.mu.Lock()
 	notifiers := append([]Notifier(nil), m.notifiers...)
+	notifyObs := m.onNotify
 	m.mu.Unlock()
 	if len(notifiers) > 0 {
 		notifyReq := SubmissionRequest{
@@ -203,7 +212,10 @@ func (m *Manager) Submit(ctx context.Context, providerName string, op types.Oper
 				defer func() { _ = recover() }()
 				nCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = n.NotifyRequested(nCtx, notifyReq, reviewURL)
+				nErr := n.NotifyRequested(nCtx, notifyReq, reviewURL)
+				if notifyObs != nil {
+					notifyObs(n.Name(), app.ID, nErr)
+				}
 			}(notifier)
 		}
 	}

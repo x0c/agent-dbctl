@@ -24,13 +24,16 @@ const (
 	EnvApprovalPublicURL  = "AGENT_DBCTL_APPROVAL_PUBLIC_URL"
 	EnvNtfyURL            = "AGENT_DBCTL_NTFY_URL"
 	EnvNtfyToken          = "AGENT_DBCTL_NTFY_TOKEN"
+	EnvMetricsListenAddr  = "AGENT_DBCTL_METRICS_LISTEN_ADDR"
 )
 
 // ServerConfig configures `agent-dbctl serve` for centralized C/S deployments.
 type ServerConfig struct {
 	Mode               string   `yaml:"mode" json:"mode"`
-	ListenAddr         string   `yaml:"listen_addr" json:"listen_addr"`
-	PublicURL          string   `yaml:"public_url" json:"public_url"`
+	ListenAddr          string   `yaml:"listen_addr" json:"listen_addr"`
+	MetricsListenAddr   string   `yaml:"metrics_listen_addr" json:"metrics_listen_addr"`
+	TargetProbeInterval string   `yaml:"target_probe_interval" json:"target_probe_interval"`
+	PublicURL           string   `yaml:"public_url" json:"public_url"`
 	AllowedHosts       []string `yaml:"allowed_hosts" json:"allowed_hosts"`
 	TrustProxyHeaders  bool     `yaml:"trust_proxy_headers" json:"trust_proxy_headers"`
 	TrustedProxyCIDRs  []string `yaml:"trusted_proxy_cidrs" json:"trusted_proxy_cidrs"`
@@ -195,6 +198,11 @@ func LoadServerConfig(path string, paths Paths) (ServerConfig, error) {
 	if v := strings.TrimSpace(os.Getenv(EnvListenAddr)); v != "" {
 		cfg.ListenAddr = v
 	}
+	if v := strings.TrimSpace(os.Getenv(EnvMetricsListenAddr)); v != "" {
+		cfg.MetricsListenAddr = v
+	}
+	cfg.MetricsListenAddr = strings.TrimSpace(cfg.MetricsListenAddr)
+	cfg.TargetProbeInterval = strings.TrimSpace(cfg.TargetProbeInterval)
 	if v := strings.TrimSpace(os.Getenv(EnvPublicURL)); v != "" {
 		cfg.PublicURL = v
 	}
@@ -383,6 +391,12 @@ func (c ServerConfig) Validate() error {
 			if err != nil || d <= 0 {
 				return fmt.Errorf("invalid notifications.ntfy_timeout %q", rawTimeout)
 			}
+		}
+	}
+	if rawProbe := strings.TrimSpace(c.TargetProbeInterval); rawProbe != "" && rawProbe != "0" {
+		d, err := time.ParseDuration(rawProbe)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid target_probe_interval %q", rawProbe)
 		}
 	}
 	return nil

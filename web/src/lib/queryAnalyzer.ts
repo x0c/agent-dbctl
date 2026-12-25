@@ -98,7 +98,13 @@ interface RawToken {
   line: number
 }
 
-function scanSQLTokens(sql: string): RawToken[] {
+const BACKSLASH_ESCAPE_ENGINES = new Set(['mysql', 'mariadb', 'tidb', 'clickhouse', 'tdengine', 'taos'])
+
+function engineUsesBackslashEscapes(engine: string): boolean {
+  return BACKSLASH_ESCAPE_ENGINES.has((engine || '').trim().toLowerCase())
+}
+
+function scanSQLTokens(sql: string, backslashEscapes = false): RawToken[] {
   const tokens: RawToken[] = []
   const n = sql.length
   let i = 0
@@ -186,9 +192,14 @@ function scanSQLTokens(sql: string): RawToken[] {
     if (ch === "'") {
       const start = i
       const startLine = line
+      const prevChar = i > 0 ? sql[i - 1] : ''
+      const beforePrev = i > 1 ? sql[i - 2] : ''
+      const isEscapePrefix =
+        (prevChar === 'E' || prevChar === 'e') && (i === 1 || !isIdentChar(beforePrev))
+      const allowBackslash = backslashEscapes || isEscapePrefix
       i++
       while (i < n) {
-        if (sql[i] === '\\' && i + 1 < n) {
+        if (allowBackslash && sql[i] === '\\' && i + 1 < n) {
           if (sql[i + 1] === '\n') line++
           i += 2
           continue
@@ -307,6 +318,22 @@ const TABLE_STOP_KEYWORDS = new Set([
   'ALTER',
   'RENAME',
   'COLUMN',
+  'TABLE',
+  'COMMIT',
+  'ROLLBACK',
+  'TEMP',
+  'TEMPORARY',
+  'LOCAL',
+  'SESSION',
+  'TRANSACTION',
+  'CASCADE',
+  'RESTRICT',
+  'CONCURRENTLY',
+  'INDEX',
+  'VIEW',
+  'SCHEMA',
+  'MATERIALIZED',
+  'UNLOGGED',
 ])
 
 function classifyStatementTokens(
@@ -442,6 +469,7 @@ function classifyStatementTokens(
     if (tables.length < 4) tables.push(clean)
   }
 
+  const isCreateIndex = primary === 'CREATE' && topWords.includes('INDEX')
   for (let idx = 0; idx < codeTokens.length; idx++) {
     const t = codeTokens[idx]
     if (t.kind !== 'word') continue
@@ -453,13 +481,13 @@ function classifyStatementTokens(
       u === 'TABLE' ||
       u === 'TRUNCATE' ||
       u === 'JOIN' ||
-      (primary === 'CREATE' && u === 'ON')
+      (isCreateIndex && u === 'ON')
     ) {
       let j = idx + 1
-      // Skip optional IF [NOT] EXISTS / ONLY
+      // Skip optional IF [NOT] EXISTS / ONLY / TABLE
       while (j < codeTokens.length && codeTokens[j].kind === 'word') {
         const nu = codeTokens[j].upper
-        if (nu === 'IF' || nu === 'NOT' || nu === 'EXISTS' || nu === 'ONLY') {
+        if (nu === 'IF' || nu === 'NOT' || nu === 'EXISTS' || nu === 'ONLY' || nu === 'TABLE') {
           j++
         } else {
           break
@@ -535,7 +563,7 @@ export function analyzeQuery(queryText: string, engine: string): QueryAnalysis {
     }
   }
 
-  const tokens = scanSQLTokens(queryText)
+  const tokens = scanSQLTokens(queryText, engineUsesBackslashEscapes(engine))
   const statements: AnalyzedStatement[] = []
   let stmtTokens: RawToken[] = []
   let stmtStartOffset = -1
@@ -669,7 +697,7 @@ export function formatQuery(queryText: string, engine: string): { text: string; 
     return { text: queryText, changed: false }
   }
 
-  const allTokens = scanSQLTokens(queryText)
+  const allTokens = scanSQLTokens(queryText, engineUsesBackslashEscapes(engine))
   const tokens = allTokens.filter((t) => t.kind !== 'ws')
   if (tokens.length === 0) return { text: queryText, changed: false }
 

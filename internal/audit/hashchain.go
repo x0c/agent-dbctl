@@ -316,24 +316,11 @@ func redactLexLiterals(raw string) string {
 			b.WriteString(raw[start:i])
 			continue
 		}
-		// Single-quoted literal: handle both '' and \'.
+		// Single-quoted literal: support MySQL \' escaping, PostgreSQL E'...' escaping, and standard SQL
+		// literals ending with a literal backslash such as ESCAPE '\'.
 		if ch == '\'' {
-			i++
-			for i < n {
-				if raw[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if raw[i] == '\'' {
-					i++
-					if i < n && raw[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
+			endIdx := scanRedactedSingleQuotedLiteral(raw, i)
+			i = endIdx
 			b.WriteString("'***'")
 			continue
 		}
@@ -353,6 +340,75 @@ func redactLexLiterals(raw string) string {
 		i++
 	}
 	return b.String()
+}
+
+// scanRedactedSingleQuotedLiteral returns the index immediately after the closing quote of the
+// single-quoted literal starting at quoteStart. It honors E'...' and MySQL \' escaping, and falls
+// back to standard SQL (''-only) scanning when backslash escaping would leave a literal such as
+// PostgreSQL ESCAPE '\' unclosed.
+func scanRedactedSingleQuotedLiteral(raw string, quoteStart int) int {
+	n := len(raw)
+	isEscapePrefix := false
+	if quoteStart > 0 && (raw[quoteStart-1] == 'E' || raw[quoteStart-1] == 'e') {
+		if quoteStart == 1 {
+			isEscapePrefix = true
+		} else {
+			prev := raw[quoteStart-2]
+			isEscapePrefix = !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '$')
+		}
+	}
+
+	scan := func(allowBackslash bool) (int, bool) {
+		i := quoteStart + 1
+		for i < n {
+			if allowBackslash && raw[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if raw[i] == '\'' {
+				i++
+				if i < n && raw[i] == '\'' {
+					i++
+					continue
+				}
+				return i, true
+			}
+			i++
+		}
+		return n, false
+	}
+
+	if isEscapePrefix {
+		end, _ := scan(true)
+		return end
+	}
+	if precededBySQLKeyword(raw, quoteStart, "ESCAPE") {
+		end, _ := scan(false)
+		return end
+	}
+	if end, closed := scan(true); closed {
+		return end
+	}
+	if end, closed := scan(false); closed {
+		return end
+	}
+	return n
+}
+
+func precededBySQLKeyword(raw string, pos int, keyword string) bool {
+	j := pos - 1
+	for j >= 0 && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+		j--
+	}
+	end := j + 1
+	for j >= 0 && ((raw[j] >= 'a' && raw[j] <= 'z') || (raw[j] >= 'A' && raw[j] <= 'Z') || raw[j] == '_') {
+		j--
+	}
+	start := j + 1
+	if start >= end {
+		return false
+	}
+	return strings.EqualFold(raw[start:end], keyword)
 }
 
 func parseDollarTag(s string, start int) (tag string, end int, ok bool) {

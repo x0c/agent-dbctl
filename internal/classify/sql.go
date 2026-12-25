@@ -271,6 +271,30 @@ func normalizeEngine(engine string) string {
 	return CanonicalEngine(engine)
 }
 
+func sqlBackslashEscapes(engine string) bool {
+	switch normalizeEngine(engine) {
+	case "mysql", "clickhouse", "tdengine":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSQLEscapeStringPrefix(s string, quoteIdx int) bool {
+	if quoteIdx <= 0 {
+		return false
+	}
+	prev := s[quoteIdx-1]
+	if prev != 'E' && prev != 'e' {
+		return false
+	}
+	if quoteIdx == 1 {
+		return true
+	}
+	before := s[quoteIdx-2]
+	return !((before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z') || (before >= '0' && before <= '9') || before == '_' || before == '$')
+}
+
 func classifySQL(engine, raw string) types.Classification {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -285,7 +309,8 @@ func classifySQL(engine, raw string) types.Classification {
 		}
 	}
 
-	stmts, unclosed := splitSQLStatements(trimmed)
+	backslashEscapes := sqlBackslashEscapes(engine)
+	stmts, unclosed := splitSQLStatementsWithOpts(trimmed, backslashEscapes)
 	if unclosed {
 		return types.Classification{
 			Engine:         engine,
@@ -322,7 +347,7 @@ func classifySQL(engine, raw string) types.Classification {
 	}
 
 	for _, stmt := range stmts {
-		sum := classifySingleSQL(stmt)
+		sum := classifySingleSQLWithOpts(stmt, backslashEscapes)
 		out.Statements = append(out.Statements, sum)
 		for _, f := range sum.Flags {
 			flagSet[f] = true
@@ -343,8 +368,8 @@ func classifySQL(engine, raw string) types.Classification {
 	return out
 }
 
-func classifySingleSQL(stmt string) types.StatementSummary {
-	rawTokens := tokenizeSQLWithPunctuation(stmt)
+func classifySingleSQLWithOpts(stmt string, backslashEscapes bool) types.StatementSummary {
+	rawTokens := tokenizeSQLWithPunctuationOpts(stmt, backslashEscapes)
 	snippet := truncateSnippet(stmt, 120)
 	return classifySQLTokens(rawTokens, snippet)
 }
@@ -515,6 +540,30 @@ func classifySQLTokens(rawTokens []string, snippet string) types.StatementSummar
 			StatementType: first,
 			RiskLevel:     types.RiskDDL,
 			Flags:         flags,
+			Snippet:       snippet,
+		}
+
+	case "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE":
+		return types.StatementSummary{
+			StatementType: "TRANSACTION",
+			RiskLevel:     types.RiskWrite,
+			Flags:         append(flags, "transaction_control"),
+			Snippet:       snippet,
+		}
+
+	case "START":
+		if len(kwUpper) >= 2 && kwUpper[1] == "TRANSACTION" {
+			return types.StatementSummary{
+				StatementType: "TRANSACTION",
+				RiskLevel:     types.RiskWrite,
+				Flags:         append(flags, "transaction_control"),
+				Snippet:       snippet,
+			}
+		}
+		return types.StatementSummary{
+			StatementType: "UNKNOWN_" + first,
+			RiskLevel:     types.RiskUnknown,
+			Flags:         append(flags, "unrecognized_statement"),
 			Snippet:       snippet,
 		}
 
@@ -1126,11 +1175,16 @@ func selectIntoTable(upper []string) bool {
 
 // splitSQLStatements splits multi-statement SQL while honoring quotes, PG dollar quotes, and comments.
 func splitSQLStatements(s string) ([]string, bool) {
+	return splitSQLStatementsWithOpts(s, false)
+}
+
+func splitSQLStatementsWithOpts(s string, backslashEscapes bool) ([]string, bool) {
 	var stmts []string
 	var cur strings.Builder
 	i := 0
 	n := len(s)
 	inSingle := false
+	inSingleEscape := false
 	inDouble := false
 	inBacktick := false
 	lineComment := false
@@ -1181,7 +1235,7 @@ func splitSQLStatements(s string) ([]string, bool) {
 		}
 		if inSingle {
 			cur.WriteByte(ch)
-			if ch == '\\' && i+1 < n {
+			if inSingleEscape && ch == '\\' && i+1 < n {
 				cur.WriteByte(s[i+1])
 				i += 2
 				continue
@@ -1193,6 +1247,7 @@ func splitSQLStatements(s string) ([]string, bool) {
 					continue
 				}
 				inSingle = false
+				inSingleEscape = false
 			}
 			i++
 			continue
@@ -1252,6 +1307,7 @@ func splitSQLStatements(s string) ([]string, bool) {
 		}
 		if ch == '\'' {
 			inSingle = true
+			inSingleEscape = backslashEscapes || isSQLEscapeStringPrefix(s, i)
 			cur.WriteByte(ch)
 			i++
 			continue
@@ -1322,6 +1378,10 @@ func isSQLWhitespace(c byte) bool {
 }
 
 func tokenizeSQLWithPunctuation(stmt string) []string {
+	return tokenizeSQLWithPunctuationOpts(stmt, false)
+}
+
+func tokenizeSQLWithPunctuationOpts(stmt string, backslashEscapes bool) []string {
 	tokens := make([]string, 0, 16)
 	i := 0
 	n := len(stmt)
@@ -1366,9 +1426,10 @@ func tokenizeSQLWithPunctuation(stmt string) []string {
 			continue
 		}
 		if ch == '\'' {
+			escapeMode := backslashEscapes || isSQLEscapeStringPrefix(stmt, i)
 			i++
 			for i < n {
-				if stmt[i] == '\\' && i+1 < n {
+				if escapeMode && stmt[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}

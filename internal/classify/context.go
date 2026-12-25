@@ -36,7 +36,8 @@ func ExtractQueryContext(engine, raw string) QueryContext {
 
 	switch family {
 	case types.FamilySQL:
-		stmts, _ := splitSQLStatements(strings.TrimSpace(raw))
+		backslashEscapes := sqlBackslashEscapes(engine)
+		stmts, _ := splitSQLStatementsWithOpts(strings.TrimSpace(raw), backslashEscapes)
 		if len(stmts) > 0 {
 			ctx.Normalized = strings.Join(strings.Fields(strings.Join(stmts, "; ")), " ")
 		} else {
@@ -48,7 +49,7 @@ func ExtractQueryContext(engine, raw string) QueryContext {
 		pragmaSeen := map[string]bool{}
 		var noLitParts []string
 		for _, stmt := range stmts {
-			toks := tokenizeSQLWithPunctuation(stmt)
+			toks := tokenizeSQLWithPunctuationOpts(stmt, backslashEscapes)
 			ctx.Tokens = append(ctx.Tokens, toks...)
 			if len(toks) > 0 {
 				noLitParts = append(noLitParts, strings.Join(toks, " "))

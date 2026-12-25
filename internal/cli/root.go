@@ -552,6 +552,7 @@ Typical agent workflow:
 		out       string
 		force     bool
 		wait      bool
+		noBrowser bool
 	}
 	execCmd := &cobra.Command{
 		Use:   "exec [query]",
@@ -641,6 +642,11 @@ Agent defaults:
 				exitCode = writeRPCErr(ic, err)
 				return nil
 			}
+			if client.IsRemote() && resp.Status == types.OpWaitingApproval && !execOpts.dryRun && !execOpts.preflight && !execOpts.noBrowser {
+				if openURL, ok := resolveAutoOpenApprovalURL(resp.ApprovalURL); ok {
+					_ = openBrowserFn(openURL)
+				}
+			}
 			if client.IsRemote() && waitVal && !execOpts.dryRun && !execOpts.preflight &&
 				(resp.Status == types.OpWaitingApproval || resp.Status == types.OpRunning || resp.Status == types.OpPending) {
 				waitDur := 600 * time.Second
@@ -693,6 +699,7 @@ Agent defaults:
 	execCmd.Flags().StringVar(&execOpts.out, "out", "", "Write result JSON atomically to file path")
 	execCmd.Flags().BoolVar(&execOpts.force, "force", false, "Overwrite existing --out file")
 	execCmd.Flags().BoolVar(&execOpts.wait, "wait", true, "Wait for human approval (defaults to true in TTY, false in non-TTY/agent mode)")
+	execCmd.Flags().BoolVar(&execOpts.noBrowser, "no-browser", false, "Do not automatically open the approval URL in the local browser")
 	annotateCommand(execCmd, RiskExecuteRemote, "agent-dbctl exec --db prod-orders --sql \"SELECT id FROM orders LIMIT 20\" --json\nagent-dbctl exec --db prod-orders --format objects --sql \"SELECT id, status FROM orders LIMIT 5\" --json\nagent-dbctl exec --db prod-orders --preflight --reason \"Fix stuck order\" --sql \"UPDATE orders SET status='paid' WHERE id=42\" --json")
 
 	// ---- op ----
@@ -880,7 +887,7 @@ Agent defaults:
 				}
 			}
 			if !uiNoOpen && os.Getenv(config.EnvNoBrowser) != "1" {
-				_ = approval.OpenBrowser(targetURL)
+				_ = openBrowserFn(targetURL)
 			}
 			if ic.JSONMode {
 				exitCode = ic.WriteSuccess(map[string]any{"web_url": targetURL, "base_url": id.WebURL, "session": id.Session}, types.Meta{})
@@ -2214,4 +2221,27 @@ func detectWorkspaceContext(ctx context.Context, noWorkspace bool) (string, []st
 	}
 	cwd, _ := os.Getwd()
 	return cwd, config.DetectGitRemotes(ctx, cwd)
+}
+
+var openBrowserFn = approval.OpenBrowser
+
+func resolveAutoOpenApprovalURL(rawURL string) (string, bool) {
+	if os.Getenv(config.EnvNoBrowser) == "1" {
+		return "", false
+	}
+	if ci := strings.TrimSpace(os.Getenv("CI")); ci == "1" || strings.EqualFold(ci, "true") {
+		return "", false
+	}
+	clean := approval.SanitizeTicketURL(rawURL)
+	if clean == "" {
+		return "", false
+	}
+	u, err := url.Parse(clean)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || !config.IsLoopbackURL(clean)) {
+		return "", false
+	}
+	return clean, true
 }

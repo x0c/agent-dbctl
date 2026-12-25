@@ -247,7 +247,7 @@ func ResolveActiveContext(paths Paths, flagContext string) (ClientContext, bool,
 	}
 
 	envEndpoint := strings.TrimSpace(os.Getenv(EnvEndpoint))
-	if !explicit && envEndpoint != "" {
+	if (!explicit || selected == "env") && envEndpoint != "" {
 		ctxCfg := ClientContext{
 			Name:     "env",
 			Mode:     ContextModeRemote,
