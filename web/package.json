@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build && node -e \"require('fs').writeFileSync('../internal/webui/dist/.gitkeep', '')\"",
     "typecheck": "tsc -b",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:unit": "node --test tests/*.test.ts"
   },
   "dependencies": {
     "@x0c/ui": "https://github.com/x0c/web-ui-kit/releases/download/v0.6.0/x0c-ui-0.6.0.tgz",
