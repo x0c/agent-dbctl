@@ -251,13 +251,21 @@ export function ApprovalReviewCard({
         )}
         {triggerLabels.length > 0 && (
           <div className="flex items-baseline gap-1.5 sm:col-span-2">
-            <span className="shrink-0 text-muted-foreground">{t('approvals.detailsToggle')}:</span>
+            <span className="shrink-0 text-muted-foreground">{t('approvals.triggerLabel')}:</span>
             <span className="text-foreground/85">{triggerLabels.join(' · ')}</span>
           </div>
         )}
-        <div className="flex items-baseline gap-1.5 sm:col-span-2">
+        <div className="flex items-baseline gap-1.5">
+          <span className="shrink-0 text-muted-foreground">{t('approvals.submittedAt')}:</span>
+          <span className="font-mono tabular-nums text-foreground/85">
+            {fmtDateTime(approval.created_at_utc, locale)}
+          </span>
+        </div>
+        <div className="flex items-baseline gap-1.5">
           <span className="shrink-0 text-muted-foreground">ID:</span>
-          <span className="min-w-0 truncate font-mono text-muted-foreground">{approval.id}</span>
+          <span className="min-w-0 truncate font-mono text-muted-foreground" title={approval.id}>
+            {approval.id}
+          </span>
         </div>
       </div>
     )

@@ -150,14 +150,14 @@ test('approval focused view is clean by default and discloses details/outline/se
 
     if (shotDir) {
       fs.mkdirSync(shotDir, { recursive: true })
-      await page.screenshot({ path: path.join(shotDir, 'mobile-dark-default.png') })
+      await page.screenshot({ path: path.join(shotDir, 'mobile-dark-default.png'), animations: 'disabled' })
     }
 
     // Progressive disclosure: expand request details
     await page.getByRole('button', { name: '详情' }).first().click()
     await expect(page.getByText(harness.approvalId)).toBeVisible()
     if (shotDir) {
-      await page.screenshot({ path: path.join(shotDir, 'mobile-dark-details.png') })
+      await page.screenshot({ path: path.join(shotDir, 'mobile-dark-details.png'), animations: 'disabled' })
     }
     await page.getByRole('button', { name: '详情' }).first().click()
 
@@ -168,7 +168,7 @@ test('approval focused view is clean by default and discloses details/outline/se
     expect(outlineText).not.toContain('keep_fsm, COMMIT')
     expect(outlineText).not.toContain('TABLE, serving.fund_screen_metric')
     if (shotDir) {
-      await page.screenshot({ path: path.join(shotDir, 'mobile-dark-outline.png') })
+      await page.screenshot({ path: path.join(shotDir, 'mobile-dark-outline.png'), animations: 'disabled' })
     }
     await page.getByRole('button', { name: /语句大纲/ }).click()
 
@@ -178,7 +178,7 @@ test('approval focused view is clean by default and discloses details/outline/se
     await page.goto(harness.approvalUrl, { waitUntil: 'networkidle' })
     await expect(page.getByText('TRUNCATE TABLE serving.fund_screen_metric;')).toBeVisible()
     if (shotDir) {
-      await page.screenshot({ path: path.join(shotDir, 'desktop-light-default.png') })
+      await page.screenshot({ path: path.join(shotDir, 'desktop-light-default.png'), animations: 'disabled' })
     }
   } finally {
     harness.cleanup()

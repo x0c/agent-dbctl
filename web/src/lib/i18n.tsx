@@ -216,6 +216,8 @@ const EN_MESSAGES = {
   'approvals.focused.doneHint': 'Decision recorded. You can close this window and return to your agent.',
   'approvals.focused.expiredHint': 'This approval request has expired.',
   'approvals.detailsToggle': 'Request details',
+  'approvals.triggerLabel': 'Triggers',
+  'approvals.submittedAt': 'Submitted',
 
   'catalog.title': 'Systems & Databases',
   'catalog.topologyYaml': 'Topology YAML',
@@ -803,6 +805,8 @@ const ZH_MESSAGES: Record<TranslationKey, string> = {
   'approvals.focused.doneHint': '审批结果已提交，你可以关闭此窗口并返回 Agent 继续操作。',
   'approvals.focused.expiredHint': '该审批请求已过期。',
   'approvals.detailsToggle': '请求元信息',
+  'approvals.triggerLabel': '触发原因',
+  'approvals.submittedAt': '提交时间',
 
   'catalog.title': '系统与数据库',
   'catalog.topologyYaml': '拓扑 YAML',
