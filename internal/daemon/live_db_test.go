@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/x0c/agent-dbctl/internal/policy"
 	"github.com/x0c/agent-dbctl/internal/types"
 )
 
@@ -1333,5 +1334,288 @@ func TestLiveMultiDatabaseEngines(t *testing.T) {
 	verify, err := svc.Store().VerifyAuditChain(ctx)
 	if err != nil || !verify.Valid {
 		t.Fatalf("audit chain verify failed after live tests: %+v err=%v", verify, err)
+	}
+}
+
+func TestLiveDoris(t *testing.T) {
+	if os.Getenv("AGENT_DBCTL_LIVE_TEST") != "1" {
+		t.Skip("skipping live Doris tests (set AGENT_DBCTL_LIVE_TEST=1 to enable)")
+	}
+	host := strings.TrimSpace(os.Getenv("AGENT_DBCTL_DORIS_HOST"))
+	roPass := os.Getenv("AGENT_DBCTL_DORIS_RO_PASS")
+	rwPass := os.Getenv("AGENT_DBCTL_DORIS_RW_PASS")
+	if host == "" || roPass == "" || rwPass == "" {
+		t.Skip("AGENT_DBCTL_DORIS_HOST, AGENT_DBCTL_DORIS_RO_PASS, and AGENT_DBCTL_DORIS_RW_PASS must be set")
+	}
+	port := 9030
+	if p := strings.TrimSpace(os.Getenv("AGENT_DBCTL_DORIS_PORT")); p != "" {
+		var parsed int
+		if err := json.Unmarshal([]byte(p), &parsed); err == nil && parsed > 0 {
+			port = parsed
+		}
+	}
+	roUser := envOr("AGENT_DBCTL_DORIS_RO_USER", "adbctl_ro")
+	rwUser := envOr("AGENT_DBCTL_DORIS_RW_USER", "adbctl_rw")
+	dbName := envOr("AGENT_DBCTL_DORIS_DB", "agent_dbctl_test")
+
+	srv, _ := setupIsolatedServer(t)
+	svc := srv.Service()
+	ctx := context.Background()
+
+	sys, err := svc.Store().UpsertSystem(ctx, "live-test", types.System{
+		Slug:           "live-doris",
+		Name:           "Live Doris",
+		Owner:          "qa",
+		WorkspacePaths: []string{t.TempDir()},
+	})
+	if err != nil {
+		t.Fatalf("upsert system: %v", err)
+	}
+	roCred, err := svc.Store().UpsertCredentialProfile(ctx, "live-test", types.CredentialProfile{
+		Name:        "doris-ro",
+		Kind:        types.CredEnvRef,
+		AccessLevel: types.AccessReadOnly,
+		Username:    roUser,
+		EnvVarName:  "AGENT_DBCTL_DORIS_RO_PASS",
+	})
+	if err != nil {
+		t.Fatalf("upsert doris ro cred: %v", err)
+	}
+	rwCred, err := svc.Store().UpsertCredentialProfile(ctx, "live-test", types.CredentialProfile{
+		Name:        "doris-rw",
+		Kind:        types.CredEnvRef,
+		AccessLevel: types.AccessReadWrite,
+		Username:    rwUser,
+		EnvVarName:  "AGENT_DBCTL_DORIS_RW_PASS",
+	})
+	if err != nil {
+		t.Fatalf("upsert doris rw cred: %v", err)
+	}
+
+	inst, err := svc.Store().UpsertInstance(ctx, "live-test", types.Instance{
+		Name:   "live-doris-41",
+		Engine: "doris",
+		Host:   host,
+		Port:   port,
+		Role:   types.RolePrimary,
+	})
+	if err != nil {
+		t.Fatalf("upsert doris instance: %v", err)
+	}
+	prodTgt, err := svc.Store().UpsertTarget(ctx, "live-test", types.Target{
+		Ref:             "live-doris/prod/" + dbName,
+		Alias:           "live-prod-doris",
+		OwnerSystemID:   sys.ID,
+		EnvironmentCode: "prod",
+		InstanceID:      inst.ID,
+		DatabaseName:    dbName,
+		ROCredentialID:  roCred.ID,
+		RWCredentialID:  rwCred.ID,
+	})
+	if err != nil {
+		t.Fatalf("upsert doris prod target: %v", err)
+	}
+
+	// Install doris-olap-guard pack on prod target.
+	pack, ok := policy.GetBuiltinRulePack("doris-olap-guard")
+	if !ok {
+		t.Fatal("missing doris-olap-guard builtin pack")
+	}
+	for _, r := range pack.Rules {
+		r.ScopeType = "target"
+		r.ScopeID = prodTgt.ID
+		if _, err := svc.Store().UpsertRiskPatternRule(ctx, "live-test", r); err != nil {
+			t.Fatalf("install doris-olap-guard rule %s: %v", r.Name, err)
+		}
+	}
+
+	// 1. Ping & live dialect negotiation via @@version_comment.
+	det, err := svc.ResolveTarget(ctx, prodTgt.Ref, "")
+	if err != nil {
+		t.Fatalf("resolve doris prod target: %v", err)
+	}
+	ping := svc.PingTarget(ctx, det)
+	if !ping.Reachable {
+		t.Fatalf("Doris Ping failed: %+v", ping)
+	}
+	if ping.Dialect != "doris" || ping.Capabilities == nil {
+		t.Fatalf("expected doris dialect & capabilities, got %+v", ping)
+	}
+	if ping.Capabilities.MajorVersion != 4 || ping.Capabilities.MinorVersion != 1 {
+		t.Fatalf("expected Doris 4.1 capabilities, got %+v", ping.Capabilities)
+	}
+	if ping.Capabilities.ExplainFormat != "doris_explain" || ping.Capabilities.SupportsExplainJSON || ping.Capabilities.SupportsReadOnlySession {
+		t.Fatalf("unexpected Doris capability flags: %+v", ping.Capabilities)
+	}
+	if !strings.Contains(strings.ToLower(ping.ServerVersion), "doris-4.1") {
+		t.Fatalf("expected ServerVersion to include doris-4.1, got %q", ping.ServerVersion)
+	}
+
+	// 2. Discover databases & introspect schema (including SHOW CREATE TABLE notes & 3-part catalog name).
+	dbs, err := svc.DiscoverInstance(ctx, inst.ID, roCred.ID, dbName)
+	if err != nil || len(dbs) == 0 {
+		t.Fatalf("Doris DiscoverInstance failed: dbs=%v err=%v", dbs, err)
+	}
+	foundDB := false
+	for _, d := range dbs {
+		if d == dbName {
+			foundDB = true
+			break
+		}
+	}
+	if !foundDB {
+		t.Fatalf("expected %s in discovered DBs %v", dbName, dbs)
+	}
+	listRaw, err := svc.InspectSchema(ctx, prodTgt.Alias, "", "", "", 50)
+	if err != nil {
+		t.Fatalf("Doris ListTables failed: %v", err)
+	}
+	listRes, ok := listRaw.(*types.SchemaListResult)
+	if !ok || len(listRes.Items) < 2 {
+		t.Fatalf("unexpected Doris schema list: %+v", listRaw)
+	}
+	descRaw, err := svc.InspectSchema(ctx, prodTgt.Alias, "", "events", "", 0)
+	if err != nil {
+		t.Fatalf("Doris DescribeTable(events) failed: %v", err)
+	}
+	descRes, ok := descRaw.(*types.TableSchema)
+	if !ok || len(descRes.Columns) != 3 {
+		t.Fatalf("unexpected Doris DescribeTable(events): %+v", descRaw)
+	}
+	notesJoined := strings.ToUpper(strings.Join(descRes.Notes, "\n"))
+	for _, want := range []string{"DUPLICATE KEY", "PARTITION BY", "DISTRIBUTED BY"} {
+		if !strings.Contains(notesJoined, want) {
+			t.Fatalf("expected %q in Doris TableSchema.Notes, got %+v", want, descRes.Notes)
+		}
+	}
+	if _, err := svc.InspectSchema(ctx, prodTgt.Alias, "", "internal."+dbName+".events", "", 0); err != nil {
+		t.Fatalf("Doris 3-part DescribeTable failed: %v", err)
+	}
+
+	// 3. Preflight (doris_explain): unpruned vs pruned vs unanalyzed stats.
+	pfUnpruned, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "SELECT id, payload FROM events WHERE payload = 'alpha' LIMIT 5",
+		Preflight:        true,
+	})
+	if err != nil || pfUnpruned.Preflight == nil || pfUnpruned.Preflight.Format != "doris_explain" || !pfUnpruned.Preflight.FullScan {
+		t.Fatalf("expected Doris unpruned preflight FullScan=true, got %+v err=%v", pfUnpruned, err)
+	}
+	if !strings.Contains(strings.Join(pfUnpruned.Preflight.Warnings, " "), "unpruned scan") {
+		t.Fatalf("expected unpruned scan warning, got %+v", pfUnpruned.Preflight.Warnings)
+	}
+
+	pfPruned, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "SELECT id, payload FROM events WHERE dt = '2026-01-15' LIMIT 5",
+		Preflight:        true,
+	})
+	if err != nil || pfPruned.Preflight == nil || pfPruned.Preflight.Format != "doris_explain" || pfPruned.Preflight.FullScan {
+		t.Fatalf("expected Doris pruned preflight FullScan=false, got %+v err=%v", pfPruned, err)
+	}
+
+	pfNoStats, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "SELECT id, val FROM no_stats_tbl WHERE id = 1 LIMIT 5",
+		Preflight:        true,
+	})
+	if err != nil || pfNoStats.Preflight == nil || pfNoStats.Preflight.Format != "doris_explain" || !pfNoStats.Preflight.FullScan {
+		t.Fatalf("expected Doris unanalyzed table preflight fail-closed FullScan=true, got %+v err=%v", pfNoStats, err)
+	}
+
+	// 4. Safe read succeeds on prod with least-privilege SELECT_PRIV account.
+	safeRes, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "SELECT id, payload FROM events WHERE dt = '2026-01-15' LIMIT 5",
+		Wait:             true,
+	})
+	if err != nil || safeRes.Status != types.OpSucceeded || len(safeRes.Result.Rows) != 1 {
+		t.Fatalf("expected Doris safe read 1 row, got %+v err=%v", safeRes, err)
+	}
+
+	// 5. doris-olap-guard denies TVF, AI_*, and SET_VAR hints.
+	for _, blocked := range []string{
+		`SELECT * FROM s3("uri"="s3://bucket/a.csv") LIMIT 1`,
+		`SELECT AI_SUMMARIZE('res', payload) FROM events WHERE dt = '2026-01-15' LIMIT 1`,
+		`SELECT /*+ SET_VAR(query_timeout=9999) */ id FROM dim_region WHERE id = 1 LIMIT 1`,
+	} {
+		res, err := svc.Execute(ctx, types.ExecRequest{
+			TargetRefOrAlias: prodTgt.Alias,
+			Query:            blocked,
+			Wait:             true,
+		})
+		if err != nil || res.Status != types.OpDenied {
+			t.Fatalf("expected doris-olap-guard DENY for %q, got status=%s res=%+v err=%v", blocked, res.Status, res, err)
+		}
+	}
+
+	// 6. Approved write on prod (INSERT -> approve -> verify -> DELETE cleanup).
+	ins, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "INSERT INTO dim_region VALUES (99, 'live-test')",
+		Reason:           "Live Doris approval test",
+		Wait:             false,
+	})
+	if err != nil || ins.Status != types.OpWaitingApproval {
+		t.Fatalf("expected Doris write waiting_approval, got %+v err=%v", ins, err)
+	}
+	approvePendingHTTP(t, srv.WebURL(), ins.ApprovalID, ins.ApprovalURL, "approved doris insert")
+	insDone := waitOpTerminal(t, ctx, svc, ins.OperationID)
+	if insDone.Status != types.OpSucceeded {
+		t.Fatalf("expected Doris approved INSERT succeeded, got %+v", insDone)
+	}
+	chkOp, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "SELECT id, name FROM dim_region WHERE id = 99 LIMIT 1",
+		Reason:           "Verify approved Doris insert landed",
+		Wait:             false,
+	})
+	if err != nil {
+		t.Fatalf("Doris verify SELECT failed: %v", err)
+	}
+	chk := chkOp
+	if chk.Status == types.OpWaitingApproval {
+		approvePendingHTTP(t, srv.WebURL(), chk.ApprovalID, chk.ApprovalURL, "approved doris verify read")
+		chk = waitOpTerminal(t, ctx, svc, chk.OperationID)
+	}
+	if chk.Status != types.OpSucceeded || len(chk.Result.Rows) != 1 || chk.Result.Rows[0][1] != "live-test" {
+		t.Fatalf("expected inserted row 99 readable on Doris, got %+v", chk)
+	}
+	del, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "DELETE FROM dim_region WHERE id = 99",
+		Reason:           "Cleanup live Doris approval test",
+		Wait:             false,
+	})
+	if err != nil || del.Status != types.OpWaitingApproval {
+		t.Fatalf("expected Doris cleanup waiting_approval, got %+v err=%v", del, err)
+	}
+	approvePendingHTTP(t, srv.WebURL(), del.ApprovalID, del.ApprovalURL, "approved doris cleanup")
+	delDone := waitOpTerminal(t, ctx, svc, del.OperationID)
+	if delDone.Status != types.OpSucceeded {
+		t.Fatalf("expected Doris cleanup DELETE succeeded, got %+v", delDone)
+	}
+
+	// 7. Query cancellation via trace_id timeout.
+	sleepOp, err := svc.Execute(ctx, types.ExecRequest{
+		TargetRefOrAlias: prodTgt.Alias,
+		Query:            "SELECT sleep(10) FROM dim_region WHERE id = 1 LIMIT 1",
+		Reason:           "Live Doris trace_id cancellation test",
+		TimeoutSec:       1,
+		Wait:             false,
+	})
+	if err != nil || sleepOp.Status != types.OpWaitingApproval {
+		t.Fatalf("expected Doris sleep waiting_approval, got %+v err=%v", sleepOp, err)
+	}
+	approvePendingHTTP(t, srv.WebURL(), sleepOp.ApprovalID, sleepOp.ApprovalURL, "approved doris sleep cancel test")
+	sleepDone := waitOpTerminal(t, ctx, svc, sleepOp.OperationID)
+	if sleepDone.Status != types.OpFailed && sleepDone.Status != types.OpTimedOut {
+		t.Fatalf("expected Doris sleep(10) aborted on 1s timeout, got %+v", sleepDone)
+	}
+
+	// 8. Verify hash-chain audit integrity.
+	verify, err := svc.Store().VerifyAuditChain(ctx)
+	if err != nil || !verify.Valid {
+		t.Fatalf("audit chain verify failed after live Doris tests: %+v err=%v", verify, err)
 	}
 }

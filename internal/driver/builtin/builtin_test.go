@@ -389,6 +389,25 @@ func TestDorisConfigExplainSchemaAndReadOnlyGuard(t *testing.T) {
 		t.Fatalf("expected doris system schema scan exempt, got %+v", sysScan)
 	}
 
+	// 7b. Doris 4.1.3 Nereids unknown column statistics footer + tablets= + __DORIS_DELETE_SIGN__ fails closed.
+	doris413Unknown := &types.PreflightReport{}
+	parseDorisExplainPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "Explain String(Nereids Planner)"}},
+		Rows: [][]any{
+			{"0:VOlapScanNode(61)"},
+			{"TABLE: agent_dbctl_test.no_stats_tbl(no_stats_tbl), PREAGGREGATION: ON"},
+			{"PREDICATES: (__DORIS_DELETE_SIGN__[#2] = 0)"},
+			{"partitions=1/1 (no_stats_tbl)"},
+			{"tablets=1/1, tabletList=1798450763747"},
+			{"cardinality=1, avgRowSize=0.0, numNodes=1"},
+			{"========== STATISTICS =========="},
+			{"planned with unknown column statistics"},
+		},
+	}, doris413Unknown)
+	if !doris413Unknown.FullScan || len(doris413Unknown.Warnings) == 0 {
+		t.Fatalf("expected Doris 4.1.3 unknown column statistics footer to fail closed, got %+v", doris413Unknown)
+	}
+
 	// 8. 3-part catalog.db.table splitting & SHOW CREATE TABLE note extraction.
 	cat, sch, tbl := splitDorisObjectName("`hive_cat`.`sales`.`orders`")
 	if cat != "hive_cat" || sch != "sales" || tbl != "orders" {

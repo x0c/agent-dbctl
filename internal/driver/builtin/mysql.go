@@ -377,11 +377,12 @@ func (c *mysqlConn) preflightMySQLTabular(ctx context.Context, raw string, repor
 }
 
 var (
-	dorisPlanNodeRe    = regexp.MustCompile(`^\s*(?:\|\s*)*\d+:\s*([A-Za-z0-9_]+)`)
-	dorisPartitionsRe  = regexp.MustCompile(`(?i)\bpartitions\s*=\s*(\d+)\s*/\s*(\d+)`)
-	dorisTabletRatioRe = regexp.MustCompile(`(?i)\btabletRatio\s*=\s*(\d+)\s*/\s*(\d+)`)
-	dorisCardinalityRe = regexp.MustCompile(`(?i)\bcardinality\s*=\s*(-?\d+(?:,\d+)*(?:\.\d+)?(?:[eE][+-]?\d+)?)`)
-	dorisTableRe       = regexp.MustCompile(`(?i)\bTABLE:\s*([^\s(,]+)`)
+	dorisPlanNodeRe     = regexp.MustCompile(`^\s*(?:\|\s*)*\d+:\s*([A-Za-z0-9_]+)`)
+	dorisPartitionsRe   = regexp.MustCompile(`(?i)\bpartitions\s*=\s*(\d+)\s*/\s*(\d+)`)
+	dorisTabletRatioRe  = regexp.MustCompile(`(?i)\b(?:tabletRatio|tablets)\s*=\s*(\d+)\s*/\s*(\d+)`)
+	dorisCardinalityRe  = regexp.MustCompile(`(?i)\bcardinality\s*=\s*(-?\d+(?:,\d+)*(?:\.\d+)?(?:[eE][+-]?\d+)?)`)
+	dorisTableRe        = regexp.MustCompile(`(?i)\bTABLE:\s*([^\s(,]+)`)
+	dorisDeleteSignOnly = regexp.MustCompile(`(?i)^\s*PREDICATES:\s*\(\s*__DORIS_DELETE_SIGN__\[#\d+\]\s*=\s*0\s*\)\s*$`)
 )
 
 func isDorisExplainResult(res *types.ExecResult) bool {
@@ -443,6 +444,8 @@ func parseDorisExplainPlan(res *types.ExecResult, report *types.PreflightReport)
 	}
 	lines := make([]string, 0, len(res.Rows))
 	var cur *dorisScanNodeState
+	unknownStats := false
+	hasNonSystemScan := false
 
 	finalize := func() {
 		if cur == nil {
@@ -456,6 +459,7 @@ func parseDorisExplainPlan(res *types.ExecResult, report *types.PreflightReport)
 		if isDorisSystemTable(node.table) {
 			return
 		}
+		hasNonSystemScan = true
 		tblLabel := node.table
 		if tblLabel == "" {
 			tblLabel = node.name
@@ -492,6 +496,9 @@ func parseDorisExplainPlan(res *types.ExecResult, report *types.PreflightReport)
 		line := strings.TrimSpace(fmt.Sprint(row[0]))
 		lines = append(lines, line)
 		upper := strings.ToUpper(line)
+		if strings.Contains(upper, "PLANNED WITH UNKNOWN COLUMN STATISTICS") {
+			unknownStats = true
+		}
 		if strings.HasPrefix(upper, "PLAN FRAGMENT") ||
 			strings.HasPrefix(upper, "RESULT SINK") ||
 			strings.HasPrefix(upper, "VRESULT SINK") ||
@@ -532,7 +539,7 @@ func parseDorisExplainPlan(res *types.ExecResult, report *types.PreflightReport)
 				cur.totalTabs = total
 			}
 		}
-		if strings.Contains(upper, "PREDICATES:") {
+		if strings.Contains(upper, "PREDICATES:") && !dorisDeleteSignOnly.MatchString(line) {
 			cur.hasPredicates = true
 		}
 		if m := dorisCardinalityRe.FindStringSubmatch(line); len(m) == 2 {
@@ -544,6 +551,11 @@ func parseDorisExplainPlan(res *types.ExecResult, report *types.PreflightReport)
 		}
 	}
 	finalize()
+
+	if unknownStats && hasNonSystemScan {
+		report.FullScan = true
+		report.Warnings = append(report.Warnings, "planned with unknown column statistics (fail-closed)")
+	}
 
 	report.PlanRaw = lines
 	report.PlanSummary = fmt.Sprintf("Doris EXPLAIN rows: %d, full_scan: %v", report.EstimatedRows, report.FullScan)
