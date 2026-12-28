@@ -207,7 +207,7 @@ func TestMultiModalPatternMatchersAndPreflight(t *testing.T) {
 		}
 	}
 
-	var dmGuardRules, pgSideRules, tdGuardRules, esGuardRules []types.RiskPatternRule
+	var dmGuardRules, pgSideRules, tdGuardRules, esGuardRules, dorisGuardRules, mysqlGuardRules []types.RiskPatternRule
 	for _, pack := range policy.BuiltinRulePacks() {
 		for _, r := range pack.Rules {
 			r.ScopeType = "global"
@@ -221,8 +221,15 @@ func TestMultiModalPatternMatchersAndPreflight(t *testing.T) {
 				tdGuardRules = append(tdGuardRules, r)
 			case "es-unbounded-scan":
 				esGuardRules = append(esGuardRules, r)
+			case "doris-olap-guard":
+				dorisGuardRules = append(dorisGuardRules, r)
+			case "mysql-dos-guard":
+				mysqlGuardRules = append(mysqlGuardRules, r)
 			}
 		}
+	}
+	if len(dorisGuardRules) == 0 {
+		t.Fatal("expected doris-olap-guard builtin pack")
 	}
 	if len(dmGuardRules) == 0 || len(tdGuardRules) == 0 {
 		t.Fatal("expected dameng-sys-guard and tdengine-tsdb-guard builtin packs")
@@ -273,5 +280,42 @@ func TestMultiModalPatternMatchersAndPreflight(t *testing.T) {
 	esQuery := "POST /orders/_search\n{\"knn\":{\"field\":\"vec\",\"k\":500,\"num_candidates\":2000}}"
 	if matches, _ := policy.MatchPatternRules(resolvedES, classify.Classify("easysearch", esQuery), nil, esQuery); len(matches) == 0 {
 		t.Fatalf("expected es-unbounded-scan to match heavy knn query on easysearch")
+	}
+
+	// Dialect-exact matching: doris-olap-guard resolves for doris/selectdb/starrocks, NOT plain mysql.
+	for _, eng := range []string{"doris", "selectdb", "starrocks"} {
+		tgt := types.Target{ID: "tgt_" + eng, Ref: "dw/prod/" + eng, OwnerSystemID: "sys_dm", EnvironmentCode: "prod", Status: types.TargetActive}
+		resolved := policy.ResolveEffectivePatternRules(prodEnv, dmSys, tgt, eng, types.FamilySQL, dorisGuardRules)
+		if len(resolved) != len(dorisGuardRules) {
+			t.Fatalf("expected %d doris-olap-guard rules for %s, got %d", len(dorisGuardRules), eng, len(resolved))
+		}
+		for _, denySQL := range []string{
+			`SELECT * FROM s3("uri"="s3://b/a.csv") LIMIT 5`,
+			`SELECT AI_SUMMARIZE('res', body) FROM docs WHERE id = 1 LIMIT 1`,
+			`SELECT /*+ SET_VAR(query_timeout=9999) */ id FROM docs WHERE id = 1 LIMIT 1`,
+		} {
+			matches, _ := policy.MatchPatternRules(resolved, classify.Classify(eng, denySQL), nil, denySQL)
+			if len(matches) == 0 || matches[0].Action != types.PatternActionDeny {
+				t.Fatalf("expected doris-olap-guard DENY on %s for %q, got %+v", eng, denySQL, matches)
+			}
+		}
+		unfiltered := `SELECT id FROM docs`
+		if matches, _ := policy.MatchPatternRules(resolved, classify.Classify(eng, unfiltered), nil, unfiltered); len(matches) == 0 || matches[0].Action != types.PatternActionRequireApproval {
+			t.Fatalf("expected doris-olap-guard require_approval for unfiltered %s query, got %+v", eng, matches)
+		}
+		predicatedFullScan := `SELECT id FROM docs WHERE dt = '2026-12-01' LIMIT 10`
+		if matches, _ := policy.MatchPatternRules(resolved, classify.Classify(eng, predicatedFullScan), &types.PreflightReport{FullScan: true, EstimatedRows: 50000}, predicatedFullScan); len(matches) == 0 || matches[0].Action != types.PatternActionRequireApproval {
+			t.Fatalf("expected doris-olap-guard require_approval for FullScan=true on %s, got %+v", eng, matches)
+		}
+	}
+	mysqlTgt := types.Target{ID: "tgt_mysql", Ref: "app/prod/mysql", OwnerSystemID: "sys_dm", EnvironmentCode: "prod", Status: types.TargetActive}
+	if resolved := policy.ResolveEffectivePatternRules(prodEnv, dmSys, mysqlTgt, "mysql", types.FamilySQL, dorisGuardRules); len(resolved) != 0 {
+		t.Fatalf("doris-olap-guard must NOT bleed onto plain mysql targets, got %+v", resolved)
+	}
+	// Family-level mysql-dos-guard still resolves for both mysql and doris.
+	for _, eng := range []string{"mysql", "doris"} {
+		if resolved := policy.ResolveEffectivePatternRules(prodEnv, dmSys, mysqlTgt, eng, types.FamilySQL, mysqlGuardRules); len(resolved) != len(mysqlGuardRules) {
+			t.Fatalf("expected mysql-dos-guard to resolve for %s, got %d/%d", eng, len(resolved), len(mysqlGuardRules))
+		}
 	}
 }

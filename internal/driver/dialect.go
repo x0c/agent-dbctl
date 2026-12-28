@@ -263,21 +263,24 @@ func detectMySQLCapabilities(caps types.ServerCapabilities, rawEng, ver, comment
 		return caps
 	case strings.Contains(lower, "starrocks") || rawEng == "starrocks":
 		caps.Dialect = "starrocks"
-		caps.MajorVersion, caps.MinorVersion = parseDialectMajorMinor(ver, "starrocks")
-		caps.ExplainFormat = "mysql_tabular"
+		caps.MajorVersion, caps.MinorVersion = parseDialectVersionWithComment(ver, comment, "starrocks")
+		caps.ExplainFormat = "doris_explain"
 		caps.SupportsExplainJSON = false
+		caps.SupportsReadOnlySession = false
 		return caps
 	case strings.Contains(lower, "selectdb") || rawEng == "selectdb":
 		caps.Dialect = "selectdb"
-		caps.MajorVersion, caps.MinorVersion = parseDialectMajorMinor(ver, "selectdb")
-		caps.ExplainFormat = "mysql_tabular"
+		caps.MajorVersion, caps.MinorVersion = parseDialectVersionWithComment(ver, comment, "selectdb")
+		caps.ExplainFormat = "doris_explain"
 		caps.SupportsExplainJSON = false
+		caps.SupportsReadOnlySession = false
 		return caps
 	case strings.Contains(lower, "doris") || rawEng == "doris":
 		caps.Dialect = "doris"
-		caps.MajorVersion, caps.MinorVersion = parseDialectMajorMinor(ver, "doris")
-		caps.ExplainFormat = "mysql_tabular"
+		caps.MajorVersion, caps.MinorVersion = parseDialectVersionWithComment(ver, comment, "doris")
+		caps.ExplainFormat = "doris_explain"
 		caps.SupportsExplainJSON = false
+		caps.SupportsReadOnlySession = false
 		return caps
 	case strings.Contains(lower, "gbase") || rawEng == "gbase" || rawEng == "gbase8a" || rawEng == "gbase-8a":
 		caps.Dialect = "gbase8a"
@@ -485,6 +488,25 @@ func extractInfoField(info, key string) string {
 		}
 	}
 	return ""
+}
+
+func parseDialectVersionWithComment(ver, comment, marker string) (int, int) {
+	lowerMarker := strings.ToLower(marker)
+	if comment != "" && strings.Contains(strings.ToLower(comment), lowerMarker) {
+		if maj, min := parseDialectMajorMinor(comment, marker); maj > 0 || min > 0 {
+			return maj, min
+		}
+	}
+	if ver != "" && strings.Contains(strings.ToLower(ver), lowerMarker) {
+		if maj, min := parseDialectMajorMinor(ver, marker); maj > 0 || min > 0 {
+			return maj, min
+		}
+	}
+	trimmedVer := strings.TrimSpace(ver)
+	if trimmedVer == "" || trimmedVer == "5.7.99" {
+		return 0, 0
+	}
+	return parseMajorMinor(trimmedVer)
 }
 
 func parseDialectMajorMinor(raw, marker string) (int, int) {

@@ -269,6 +269,159 @@ func TestMySQLMultiVersionConfigAndPlans(t *testing.T) {
 	}
 }
 
+func TestDorisConfigExplainSchemaAndReadOnlyGuard(t *testing.T) {
+	// 1. Session resource params pass through while dangerous flags stay blocked.
+	dorisCfg, err := buildMySQLConfig(driver.ConnectionConfig{
+		Engine:       "doris",
+		Host:         "127.0.0.1",
+		Port:         9030,
+		DatabaseName: "analytics",
+		ReadOnly:     true,
+		Credential:   secrets.ResolvedSecret{Username: "ro", Secret: "pw"},
+		Params: map[string]string{
+			"exec_mem_limit":          "4294967296",
+			"query_timeout":           "30",
+			"workload_group":          "agent_ro",
+			"multiStatements":         "true",
+			"allowAllFiles":           "true",
+			"allowCleartextPasswords": "true",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildMySQLConfig doris: %v", err)
+	}
+	if dorisCfg.MultiStatements || dorisCfg.AllowAllFiles || dorisCfg.AllowCleartextPasswords {
+		t.Fatalf("security flags must remain blocked on doris: %+v", dorisCfg)
+	}
+	if dorisCfg.Params["exec_mem_limit"] != "4294967296" || dorisCfg.Params["query_timeout"] != "30" || dorisCfg.Params["workload_group"] != "agent_ro" {
+		t.Fatalf("expected doris session params forwarded, got %+v", dorisCfg.Params)
+	}
+
+	// 2. Nereids EXPLAIN: unpruned multi-partition scan flags FullScan even if cardinality is low.
+	unpruned := &types.PreflightReport{}
+	parseDorisExplainPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "Explain String(Nereids Planner)"}},
+		Rows: [][]any{
+			{"PLAN FRAGMENT 1"},
+			{"0:VOlapScanNode(120)"},
+			{"TABLE: analytics.events(events), PREAGGREGATION: ON"},
+			{"partitions=12/12 (p1,p2,...)"},
+			{"tabletRatio=120/120"},
+			{"cardinality=500000"},
+		},
+	}, unpruned)
+	if !unpruned.FullScan || unpruned.EstimatedRows != 500000 || len(unpruned.Warnings) == 0 {
+		t.Fatalf("expected unpruned doris scan FullScan=true rows=500000 with warning, got %+v", unpruned)
+	}
+
+	// 3. Pruned multi-partition scan with predicates and small cardinality exempts FullScan.
+	pruned := &types.PreflightReport{}
+	parseDorisExplainPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "Explain String(Nereids Planner)"}},
+		Rows: [][]any{
+			{"0:VOlapScanNode(120)"},
+			{"TABLE: analytics.events(events), PREAGGREGATION: ON"},
+			{"PREDICATES: (dt[#0] = '2026-12-01')"},
+			{"partitions=2/30 (p1,p2)"},
+			{"tabletRatio=4/60"},
+			{"cardinality=800"},
+		},
+	}, pruned)
+	if pruned.FullScan || pruned.EstimatedRows != 800 {
+		t.Fatalf("expected pruned doris scan FullScan=false rows=800, got %+v", pruned)
+	}
+
+	// 4. Small single-partition scan exempts FullScan.
+	smallSingle := &types.PreflightReport{}
+	parseDorisExplainPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "Explain String"}},
+		Rows: [][]any{
+			{"0:OlapScanNode"},
+			{"TABLE: analytics.dim_region"},
+			{"partitions=1/1"},
+			{"cardinality=50"},
+		},
+	}, smallSingle)
+	if smallSingle.FullScan || smallSingle.EstimatedRows != 50 {
+		t.Fatalf("expected small single-partition doris scan FullScan=false rows=50, got %+v", smallSingle)
+	}
+
+	// 5. Unknown statistics (cardinality=-1 or missing) fail closed.
+	unknownCard := &types.PreflightReport{}
+	parseDorisExplainPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "Explain String(Nereids Planner)"}},
+		Rows: [][]any{
+			{"0:VOlapScanNode(12)"},
+			{"TABLE: analytics.no_stats"},
+			{"PREDICATES: (id[#0] = 1)"},
+			{"cardinality=-1"},
+		},
+	}, unknownCard)
+	if !unknownCard.FullScan || len(unknownCard.Warnings) == 0 {
+		t.Fatalf("expected unknown cardinality doris scan to fail closed, got %+v", unknownCard)
+	}
+
+	// 6. External lakehouse VFileScanNode without predicates fails closed.
+	extScan := &types.PreflightReport{}
+	parseDorisExplainPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "Explain String(Nereids Planner)"}},
+		Rows: [][]any{
+			{"0:VFileScanNode(99)"},
+			{"TABLE: lake.events_iceberg"},
+			{"cardinality=50000"},
+		},
+	}, extScan)
+	if !extScan.FullScan || extScan.EstimatedRows != 50000 || len(extScan.Warnings) == 0 {
+		t.Fatalf("expected unfiltered external doris scan to fail closed, got %+v", extScan)
+	}
+
+	// 7. System schema scans are exempt.
+	sysScan := &types.PreflightReport{}
+	parseDorisExplainPlan(&types.ExecResult{
+		Columns: []types.Column{{Name: "Explain String(Nereids Planner)"}},
+		Rows: [][]any{
+			{"0:VOlapScanNode(1)"},
+			{"TABLE: internal.information_schema.tables"},
+			{"cardinality=-1"},
+		},
+	}, sysScan)
+	if sysScan.FullScan {
+		t.Fatalf("expected doris system schema scan exempt, got %+v", sysScan)
+	}
+
+	// 8. 3-part catalog.db.table splitting & SHOW CREATE TABLE note extraction.
+	cat, sch, tbl := splitDorisObjectName("`hive_cat`.`sales`.`orders`")
+	if cat != "hive_cat" || sch != "sales" || tbl != "orders" {
+		t.Fatalf("splitDorisObjectName = (%q, %q, %q)", cat, sch, tbl)
+	}
+	notes := parseDorisCreateTableNotes(`CREATE TABLE orders (
+  dt DATE,
+  id BIGINT
+) ENGINE=OLAP
+DUPLICATE KEY(dt, id)
+PARTITION BY RANGE(dt) ()
+DISTRIBUTED BY HASH(id) BUCKETS 16
+PROPERTIES ("replication_num" = "3");`)
+	if len(notes) != 3 {
+		t.Fatalf("expected 3 Doris DDL notes, got %+v", notes)
+	}
+
+	// 9. Driver-level fail-closed ReadOnly guard in Execute blocks non-read queries before touching DB handle.
+	mc := &mysqlConn{cfg: driver.ConnectionConfig{Engine: "doris", ReadOnly: true}}
+	for _, blocked := range []string{
+		"INSERT INTO events VALUES (1)",
+		"SELECT * FROM s3('uri'='s3://b/f.csv') LIMIT 10",
+		"SELECT /*+ SET_VAR(query_timeout=9999) */ 1",
+		"SELECT AI_SUMMARIZE('res', body) FROM events WHERE id = 1 LIMIT 1",
+	} {
+		if _, err := mc.Execute(context.Background(), blocked, driver.ExecOpts{}); err == nil {
+			t.Fatalf("expected ReadOnly mysqlConn.Execute to reject %q", blocked)
+		} else if !strings.Contains(err.Error(), "read-only mode blocks") {
+			t.Fatalf("unexpected error for %q: %v", blocked, err)
+		}
+	}
+}
+
 func TestMongoOptionsAndBSONNormalization(t *testing.T) {
 	opts, err := buildMongoClientOptions(driver.ConnectionConfig{
 		Engine:   "mongodb",

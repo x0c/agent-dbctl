@@ -385,7 +385,7 @@ func BuildEngineGuides(drivers []types.DriverMetadata) []EngineGuide {
 			g.KeyParams = []string{"scheme=http|https", "auth_type=basic|taosd"}
 		case "mysql":
 			g.Aliases = []string{"mariadb", "tidb", "oceanbase", "oceanbase_mysql", "polardb", "polardb_mysql", "tdsql", "tdsql_mysql", "goldendb", "greatsql", "gbase", "gbase8a", "starrocks", "doris", "selectdb"}
-			g.KeyParams = []string{"charset", "parseTime"}
+			g.KeyParams = []string{"charset", "parseTime", "exec_mem_limit, query_timeout, workload_group (Doris/StarRocks)"}
 		case "sqlite":
 			g.Aliases = []string{"sqlite3"}
 			g.KeyParams = []string{"SQLite file path goes in instance.host (port=0)"}

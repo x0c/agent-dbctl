@@ -261,6 +261,50 @@ func BuiltinRulePacks() []types.BuiltinRulePack {
 			},
 		},
 		{
+			ID:          "doris-olap-guard",
+			Name:        "Doris / StarRocks OLAP & External TVF Guard",
+			Description: "Blocks external TVFs (s3/hdfs/http/local/file/jdbc/query), Doris 4.x AI functions, and SET_VAR hints; gates unbounded or unpruned OLAP scans.",
+			Engines:     []string{"doris", "selectdb", "starrocks"},
+			Rules: []types.RiskPatternRule{
+				{
+					Name:           "doris-external-tvf-ai-and-setvar",
+					Description:    "Deny Doris/StarRocks external table-valued functions, 4.x AI_* / EMBED calls, and SET_VAR optimizer hints.",
+					BuiltinPack:    "doris-olap-guard",
+					Enabled:        true,
+					Engines:        []string{"doris", "selectdb", "starrocks"},
+					Families:       []types.EngineFamily{types.FamilySQL},
+					Action:         types.PatternActionDeny,
+					ConfirmTitle:   "Doris External TVF / AI Function / SET_VAR Denied",
+					ConfirmMessage: "Statement invokes external storage/network table functions, per-row AI LLM functions, or SET_VAR session overrides.",
+					Priority:       100,
+					Condition: types.PatternCondition{
+						Any: []types.PatternCondition{
+							{Type: types.MatcherRiskFlag, Values: []string{"external_table_function", "external_ai_function", "session_var_hint"}},
+							{Type: types.MatcherFunctionCall, Values: []string{"s3", "hdfs", "http", "local", "file", "jdbc", "query", "ai_*", "embed"}},
+						},
+					},
+				},
+				{
+					Name:           "doris-unbounded-olap-scan",
+					Description:    "Require human confirmation for unfiltered, SELECT *, cross-join, or unpruned full-scan OLAP queries on Doris/StarRocks.",
+					BuiltinPack:    "doris-olap-guard",
+					Enabled:        true,
+					Engines:        []string{"doris", "selectdb", "starrocks"},
+					Families:       []types.EngineFamily{types.FamilySQL},
+					Action:         types.PatternActionRequireApproval,
+					ConfirmTitle:   "Confirm Unbounded or Unpruned Doris OLAP Scan",
+					ConfirmMessage: "Query lacks WHERE filters, uses SELECT * / cross joins, or EXPLAIN flagged an unpruned / unknown-cardinality scan.",
+					Priority:       85,
+					Condition: types.PatternCondition{
+						Any: []types.PatternCondition{
+							{Type: types.MatcherRiskFlag, Values: []string{"missing_where", "table_full_scan", "select_star_no_where", "cross_join", "implicit_cross_join"}},
+							{Type: types.MatcherPreflightMetric, Metric: "full_scan"},
+						},
+					},
+				},
+			},
+		},
+		{
 			ID:          "clickhouse-heavy-scan",
 			Name:        "ClickHouse Unbounded Scan & System Control Guard",
 			Description: "Gates ClickHouse queries lacking WHERE/LIMIT, remote/s3/url/file table functions, and system/optimize mutations.",

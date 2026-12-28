@@ -251,14 +251,15 @@ func (s *Service) openDriverConnOpts(ctx context.Context, detail types.TargetDet
 		effectiveNet.Mode != types.NetworkDirect)
 
 	connCfg := driver.ConnectionConfig{
-		Engine:          inst.Engine,
-		Host:            inst.Host,
-		Port:            inst.Port,
-		DatabaseName:    detail.Target.DatabaseName,
-		Params:          inst.Params,
-		ReadOnly:        readOnly,
-		Credential:      resolvedCred,
-		NeedsDialBridge: needsBridge,
+		Engine:                 inst.Engine,
+		Host:                   inst.Host,
+		Port:                   inst.Port,
+		DatabaseName:           detail.Target.DatabaseName,
+		Params:                 inst.Params,
+		ReadOnly:               readOnly,
+		Credential:             resolvedCred,
+		NeedsDialBridge:        needsBridge,
+		NegotiatedCapabilities: inst.Capabilities,
 	}
 
 	openFresh := func(openCtx context.Context) (driver.Conn, error) {

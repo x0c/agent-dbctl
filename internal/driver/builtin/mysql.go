@@ -2,11 +2,14 @@ package builtin
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	sqldriver "database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,7 +58,10 @@ func (d *MySQLDriver) Open(ctx context.Context, cfg driver.ConnectionConfig) (dr
 	}
 	connector := sqldriver.Connector(baseConn)
 	if cfg.ReadOnly {
-		connector = &readOnlyMySQLConnector{inner: baseConn}
+		connector = &readOnlyMySQLConnector{
+			inner:      baseConn,
+			bestEffort: isDorisFamily(cfg.Engine, cfg.NegotiatedCapabilities),
+		}
 	}
 
 	db := sql.OpenDB(connector)
@@ -79,6 +85,16 @@ func (d *MySQLDriver) Open(ctx context.Context, cfg driver.ConnectionConfig) (dr
 	if cfg.NegotiatedCapabilities != nil {
 		cp := *cfg.NegotiatedCapabilities
 		mc.caps.Store(&cp)
+	} else if isDorisFamily(cfg.Engine, nil) {
+		seeded := driver.DetectServerCapabilities(cfg.Engine, "", driver.DialectHints{})
+		mc.caps.Store(&seeded)
+	}
+	if mc.isDoris() {
+		if traceID, ok := newDorisTraceID(); ok {
+			if _, err := db.ExecContext(ctx, fmt.Sprintf("SET session_context = 'trace_id:%s'", traceID)); err == nil {
+				mc.dorisTraceID = traceID
+			}
+		}
 	}
 	return mc, nil
 }
@@ -145,10 +161,37 @@ func buildMySQLConfig(cfg driver.ConnectionConfig) (*mysql.Config, error) {
 	return myCfg, nil
 }
 
+func isDorisFamilyName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "doris", "selectdb", "starrocks":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDorisFamily(engine string, caps *types.ServerCapabilities) bool {
+	if isDorisFamilyName(engine) {
+		return true
+	}
+	return caps != nil && isDorisFamilyName(caps.Dialect)
+}
+
+func newDorisTraceID() (string, bool) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", false
+	}
+	return "adbctl-" + hex.EncodeToString(b[:]), true
+}
+
 // readOnlyMySQLConnector enforces read-only mode on every physical connection (including reconnects),
 // adapting across MySQL 5.6/5.7/8.0/8.4 and MariaDB 10.x/11.x variable conventions.
+// For Doris/SelectDB/StarRocks (bestEffort=true), protocol read-only variables are attempted without
+// failing open because those engines rely on SELECT_PRIV RBAC plus driver-level enforcement in Execute.
 type readOnlyMySQLConnector struct {
-	inner sqldriver.Connector
+	inner      sqldriver.Connector
+	bestEffort bool
 }
 
 func (c *readOnlyMySQLConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
@@ -158,6 +201,9 @@ func (c *readOnlyMySQLConnector) Connect(ctx context.Context) (sqldriver.Conn, e
 	}
 	execer, ok := conn.(sqldriver.ExecerContext)
 	if !ok {
+		if c.bestEffort {
+			return conn, nil
+		}
 		_ = conn.Close()
 		return nil, fmt.Errorf("mysql driver connection does not support ExecContext for read-only enforcement")
 	}
@@ -174,6 +220,9 @@ func (c *readOnlyMySQLConnector) Connect(ctx context.Context) (sqldriver.Conn, e
 			lastErr = err
 		}
 	}
+	if c.bestEffort {
+		return conn, nil
+	}
 	_ = conn.Close()
 	return nil, fmt.Errorf("enforce mysql read-only session failed: %w", lastErr)
 }
@@ -183,14 +232,26 @@ func (c *readOnlyMySQLConnector) Driver() sqldriver.Driver {
 }
 
 type mysqlConn struct {
-	db        *sql.DB
-	connector sqldriver.Connector
-	connID    uint64
-	cfg       driver.ConnectionConfig
-	closeHook func() error
-	closeOnce sync.Once
-	closeErr  error
-	caps      atomic.Pointer[types.ServerCapabilities]
+	db           *sql.DB
+	connector    sqldriver.Connector
+	connID       uint64
+	dorisTraceID string
+	cfg          driver.ConnectionConfig
+	closeHook    func() error
+	closeOnce    sync.Once
+	closeErr     error
+	caps         atomic.Pointer[types.ServerCapabilities]
+}
+
+func (c *mysqlConn) effectiveEngine() string {
+	if eng := strings.ToLower(strings.TrimSpace(c.cfg.Engine)); eng != "" {
+		return eng
+	}
+	return "mysql"
+}
+
+func (c *mysqlConn) isDoris() bool {
+	return isDorisFamily(c.cfg.Engine, c.Capabilities())
 }
 
 func (c *mysqlConn) Capabilities() *types.ServerCapabilities {
@@ -212,15 +273,24 @@ func (c *mysqlConn) Ping(ctx context.Context) (types.PingResult, error) {
 	err := c.db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&ver)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
-		return types.PingResult{Engine: "mysql", Reachable: false, LatencyMs: lat, Error: err.Error()}, err
+		return types.PingResult{Engine: c.effectiveEngine(), Reachable: false, LatencyMs: lat, Error: err.Error()}, err
 	}
-	caps := driver.DetectServerCapabilities("mysql", ver, driver.DialectHints{})
+	var verComment string
+	_ = c.db.QueryRowContext(ctx, "SELECT @@version_comment").Scan(&verComment)
+	verComment = strings.TrimSpace(verComment)
+
+	caps := driver.DetectServerCapabilities(c.effectiveEngine(), ver, driver.DialectHints{VersionComment: verComment})
+	displayVer := ver
+	if verComment != "" && isDorisFamilyName(caps.Dialect) && !strings.Contains(strings.ToLower(ver), caps.Dialect) {
+		displayVer = fmt.Sprintf("%s (%s)", ver, verComment)
+		caps.ServerVersion = displayVer
+	}
 	c.caps.Store(&caps)
 	return types.PingResult{
-		Engine:        "mysql",
+		Engine:        c.effectiveEngine(),
 		Dialect:       caps.Dialect,
 		Reachable:     true,
-		ServerVersion: ver,
+		ServerVersion: displayVer,
 		Capabilities:  &caps,
 		LatencyMs:     lat,
 	}, nil
@@ -244,7 +314,7 @@ func (c *mysqlConn) ListDatabases(ctx context.Context) ([]string, error) {
 }
 
 func (c *mysqlConn) Preflight(ctx context.Context, raw string, _ driver.PreflightOpts) (*types.PreflightReport, error) {
-	cls := classify.Classify("mysql", raw)
+	cls := classify.Classify(c.effectiveEngine(), raw)
 	report := &types.PreflightReport{
 		Supported: true,
 		Executed:  false,
@@ -253,6 +323,9 @@ func (c *mysqlConn) Preflight(ctx context.Context, raw string, _ driver.Prefligh
 	if !driver.CanPreflightSQL(cls) {
 		report.Warnings = append(report.Warnings, "EXPLAIN skipped for DDL/admin/multi-statement SQL")
 		return report, nil
+	}
+	if c.isDoris() {
+		return c.preflightMySQLTabular(ctx, raw, report, nil)
 	}
 	if caps := c.Capabilities(); caps != nil && caps.SupportsExplain && !caps.SupportsExplainJSON {
 		return c.preflightMySQLTabular(ctx, raw, report, nil)
@@ -284,7 +357,7 @@ func (c *mysqlConn) preflightMySQLTabular(ctx context.Context, raw string, repor
 		return report, nil
 	}
 	defer func() { _ = rows.Close() }()
-	tabRes, collectErr := collectSQLRows(rows, driver.ExecOpts{MaxRows: 100})
+	tabRes, collectErr := collectSQLRows(rows, driver.ExecOpts{MaxRows: 500})
 	if collectErr != nil {
 		msgErr := collectErr
 		if jsonErr != nil {
@@ -293,9 +366,187 @@ func (c *mysqlConn) preflightMySQLTabular(ctx context.Context, raw string, repor
 		report.Warnings = append(report.Warnings, "EXPLAIN failed: "+msgErr.Error())
 		return report, nil
 	}
+	if isDorisExplainResult(tabRes) || (c.isDoris() && len(tabRes.Columns) == 1) {
+		report.Format = "doris_explain"
+		parseDorisExplainPlan(tabRes, report)
+		return report, nil
+	}
 	report.Format = "mysql_tabular"
 	parseMySQLTabularPlan(tabRes, report)
 	return report, nil
+}
+
+var (
+	dorisPlanNodeRe    = regexp.MustCompile(`^\s*(?:\|\s*)*\d+:\s*([A-Za-z0-9_]+)`)
+	dorisPartitionsRe  = regexp.MustCompile(`(?i)\bpartitions\s*=\s*(\d+)\s*/\s*(\d+)`)
+	dorisTabletRatioRe = regexp.MustCompile(`(?i)\btabletRatio\s*=\s*(\d+)\s*/\s*(\d+)`)
+	dorisCardinalityRe = regexp.MustCompile(`(?i)\bcardinality\s*=\s*(-?\d+(?:,\d+)*(?:\.\d+)?(?:[eE][+-]?\d+)?)`)
+	dorisTableRe       = regexp.MustCompile(`(?i)\bTABLE:\s*([^\s(,]+)`)
+)
+
+func isDorisExplainResult(res *types.ExecResult) bool {
+	if res == nil || len(res.Columns) != 1 {
+		return false
+	}
+	col := strings.ToLower(strings.TrimSpace(res.Columns[0].Name))
+	return strings.HasPrefix(col, "explain string")
+}
+
+func isDorisScanNode(nodeName string) bool {
+	lower := strings.ToLower(nodeName)
+	for _, marker := range []string{
+		"olapscannode", "filescannode", "hdfsscannode", "s3scannode",
+		"jdbcscannode", "mysqlscannode", "esscannode", "odbcscannode",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDorisSystemTable(table string) bool {
+	lower := strings.ToLower(strings.TrimSpace(strings.Trim(table, "`\"")))
+	for _, prefix := range []string{"information_schema.", "mysql.", "__internal_schema."} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	// Handle 3-part catalog.db.table references (e.g. internal.information_schema.tables).
+	parts := strings.Split(lower, ".")
+	if len(parts) == 3 {
+		switch parts[1] {
+		case "information_schema", "mysql", "__internal_schema":
+			return true
+		}
+	}
+	return false
+}
+
+type dorisScanNodeState struct {
+	name          string
+	table         string
+	hasPartitions bool
+	scannedParts  int64
+	totalParts    int64
+	hasTablets    bool
+	scannedTabs   int64
+	totalTabs     int64
+	hasPredicates bool
+	hasCard       bool
+	card          int64
+}
+
+func parseDorisExplainPlan(res *types.ExecResult, report *types.PreflightReport) {
+	if res == nil {
+		return
+	}
+	lines := make([]string, 0, len(res.Rows))
+	var cur *dorisScanNodeState
+
+	finalize := func() {
+		if cur == nil {
+			return
+		}
+		node := cur
+		cur = nil
+		if node.hasCard && node.card > report.EstimatedRows {
+			report.EstimatedRows = node.card
+		}
+		if isDorisSystemTable(node.table) {
+			return
+		}
+		tblLabel := node.table
+		if tblLabel == "" {
+			tblLabel = node.name
+		}
+		// Unpruned multi-partition scan always flags FullScan (stale cardinality cannot safely exempt it).
+		if node.hasPartitions && node.totalParts > 1 && node.scannedParts == node.totalParts {
+			report.FullScan = true
+			report.Warnings = append(report.Warnings, fmt.Sprintf("unpruned scan on %s (partitions=%d/%d)", tblLabel, node.scannedParts, node.totalParts))
+			return
+		}
+		isExternal := !strings.Contains(strings.ToLower(node.name), "olapscannode")
+		needsCheck := isExternal || !node.hasPredicates
+		if needsCheck {
+			if node.hasCard && node.card > 0 && node.card <= types.SmallTableScanMaxRows {
+				return
+			}
+			report.FullScan = true
+			if !node.hasCard {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("unknown cardinality on %s (missing/stale stats)", tblLabel))
+			} else if isExternal && !node.hasPredicates {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("unfiltered external scan on %s (cardinality=%d)", tblLabel, node.card))
+			}
+		} else if !node.hasCard {
+			// Predicated scan without optimizer stats fails closed.
+			report.FullScan = true
+			report.Warnings = append(report.Warnings, fmt.Sprintf("unknown cardinality on %s (missing/stale stats)", tblLabel))
+		}
+	}
+
+	for _, row := range res.Rows {
+		if len(row) == 0 {
+			continue
+		}
+		line := strings.TrimSpace(fmt.Sprint(row[0]))
+		lines = append(lines, line)
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "PLAN FRAGMENT") ||
+			strings.HasPrefix(upper, "RESULT SINK") ||
+			strings.HasPrefix(upper, "VRESULT SINK") ||
+			strings.HasPrefix(upper, "STREAM DATA SINK") {
+			finalize()
+			continue
+		}
+		if m := dorisPlanNodeRe.FindStringSubmatch(line); len(m) == 2 {
+			finalize()
+			if isDorisScanNode(m[1]) {
+				cur = &dorisScanNodeState{name: m[1]}
+			}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if cur.table == "" {
+			if m := dorisTableRe.FindStringSubmatch(line); len(m) == 2 {
+				cur.table = strings.TrimSpace(m[1])
+			}
+		}
+		if m := dorisPartitionsRe.FindStringSubmatch(line); len(m) == 3 {
+			scanned, err1 := strconv.ParseInt(m[1], 10, 64)
+			total, err2 := strconv.ParseInt(m[2], 10, 64)
+			if err1 == nil && err2 == nil {
+				cur.hasPartitions = true
+				cur.scannedParts = scanned
+				cur.totalParts = total
+			}
+		}
+		if m := dorisTabletRatioRe.FindStringSubmatch(line); len(m) == 3 {
+			scanned, err1 := strconv.ParseInt(m[1], 10, 64)
+			total, err2 := strconv.ParseInt(m[2], 10, 64)
+			if err1 == nil && err2 == nil {
+				cur.hasTablets = true
+				cur.scannedTabs = scanned
+				cur.totalTabs = total
+			}
+		}
+		if strings.Contains(upper, "PREDICATES:") {
+			cur.hasPredicates = true
+		}
+		if m := dorisCardinalityRe.FindStringSubmatch(line); len(m) == 2 {
+			cleaned := strings.ReplaceAll(m[1], ",", "")
+			if f, err := strconv.ParseFloat(cleaned, 64); err == nil && f >= 0 {
+				cur.hasCard = true
+				cur.card = int64(f)
+			}
+		}
+	}
+	finalize()
+
+	report.PlanRaw = lines
+	report.PlanSummary = fmt.Sprintf("Doris EXPLAIN rows: %d, full_scan: %v", report.EstimatedRows, report.FullScan)
 }
 
 func walkMySQLPlan(v any, report *types.PreflightReport) {
@@ -417,7 +668,10 @@ func asInt64(v any) (int64, bool) {
 
 func (c *mysqlConn) Execute(ctx context.Context, raw string, opts driver.ExecOpts) (*types.ExecResult, error) {
 	start := time.Now()
-	cls := classify.Classify("mysql", raw)
+	cls := classify.Classify(c.effectiveEngine(), raw)
+	if c.cfg.ReadOnly && !cls.IsReadOnly {
+		return nil, fmt.Errorf("read-only mode blocks non-read %s statement (%s)", c.effectiveEngine(), cls.RiskLevel)
+	}
 	if cls.StatementCount == 1 && (cls.IsReadOnly || classify.HasReturningClause(raw)) {
 		rows, err := c.db.QueryContext(ctx, raw)
 		if err != nil {
@@ -502,7 +756,12 @@ func (c *mysqlConn) ListTables(ctx context.Context, opts driver.SchemaListOpts) 
 }
 
 func (c *mysqlConn) DescribeTable(ctx context.Context, name string) (*types.TableSchema, error) {
-	sch, tbl := driver.SplitQualifiedObject(name)
+	var catalog, sch, tbl string
+	if c.isDoris() {
+		catalog, sch, tbl = splitDorisObjectName(name)
+	} else {
+		sch, tbl = driver.SplitQualifiedObject(name)
+	}
 	if tbl == "" {
 		return nil, fmt.Errorf("table name is required")
 	}
@@ -513,11 +772,29 @@ func (c *mysqlConn) DescribeTable(ctx context.Context, name string) (*types.Tabl
 		sch = c.cfg.DatabaseName
 	}
 
-	colRows, err := c.db.QueryContext(ctx, `
+	colQuery := `
+		SELECT column_name, column_type, is_nullable, column_key, COALESCE(column_default, ''), COALESCE(extra, '')
+		FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = ?
+		ORDER BY ordinal_position`
+	colArgs := []any{sch, tbl}
+	if catalog != "" {
+		colQuery = `
+		SELECT column_name, column_type, is_nullable, column_key, COALESCE(column_default, ''), COALESCE(extra, '')
+		FROM information_schema.columns
+		WHERE table_catalog = ? AND table_schema = ? AND table_name = ?
+		ORDER BY ordinal_position`
+		colArgs = []any{catalog, sch, tbl}
+	}
+	colRows, err := c.db.QueryContext(ctx, colQuery, colArgs...)
+	if err != nil && catalog != "" {
+		// Some Doris versions expose empty/internal table_catalog; retry scoped by schema+table.
+		colRows, err = c.db.QueryContext(ctx, `
 		SELECT column_name, column_type, is_nullable, column_key, COALESCE(column_default, ''), COALESCE(extra, '')
 		FROM information_schema.columns
 		WHERE table_schema = ? AND table_name = ?
 		ORDER BY ordinal_position`, sch, tbl)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -593,6 +870,18 @@ func (c *mysqlConn) DescribeTable(ctx context.Context, name string) (*types.Tabl
 		_ = fkRows.Close()
 	}
 
+	var notes []string
+	if c.isDoris() {
+		qual := quoteMySQLIdent(sch) + "." + quoteMySQLIdent(tbl)
+		if catalog != "" {
+			qual = quoteMySQLIdent(catalog) + "." + qual
+		}
+		var ddlName, ddlText string
+		if err := c.db.QueryRowContext(ctx, "SHOW CREATE TABLE "+qual).Scan(&ddlName, &ddlText); err == nil && ddlText != "" {
+			notes = parseDorisCreateTableNotes(ddlText)
+		}
+	}
+
 	dialect := "mysql"
 	if caps := c.Capabilities(); caps != nil && caps.Dialect != "" {
 		dialect = caps.Dialect
@@ -607,16 +896,60 @@ func (c *mysqlConn) DescribeTable(ctx context.Context, name string) (*types.Tabl
 		Columns:     cols,
 		Indexes:     idxs,
 		ForeignKeys: fks,
+		Notes:       notes,
 	}, nil
 }
 
+func splitDorisObjectName(raw string) (catalog, schema, name string) {
+	trimmed := strings.TrimSpace(raw)
+	parts := strings.Split(trimmed, ".")
+	for i := range parts {
+		parts[i] = strings.Trim(strings.TrimSpace(parts[i]), "`\"[]")
+	}
+	switch len(parts) {
+	case 3:
+		return parts[0], parts[1], parts[2]
+	case 2:
+		return "", parts[0], parts[1]
+	default:
+		return "", "", parts[0]
+	}
+}
+
+func quoteMySQLIdent(ident string) string {
+	return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+}
+
+func parseDorisCreateTableNotes(ddl string) []string {
+	var notes []string
+	for _, rawLine := range strings.Split(ddl, "\n") {
+		line := strings.TrimSpace(rawLine)
+		upper := strings.ToUpper(line)
+		for _, prefix := range []string{"DUPLICATE KEY", "UNIQUE KEY", "AGGREGATE KEY", "PRIMARY KEY", "PARTITION BY", "DISTRIBUTED BY"} {
+			if strings.HasPrefix(upper, prefix) {
+				notes = append(notes, line)
+				break
+			}
+		}
+	}
+	return notes
+}
+
 func (c *mysqlConn) CancelAndDiscard() error {
-	if c.connID > 0 && c.connector != nil {
+	if (c.dorisTraceID != "" || c.connID > 0) && c.connector != nil {
 		killCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if sideConn, err := c.connector.Connect(killCtx); err == nil {
 			if execer, ok := sideConn.(sqldriver.ExecerContext); ok {
-				_, _ = execer.ExecContext(killCtx, fmt.Sprintf("KILL QUERY %d", c.connID), nil)
+				killedByTrace := false
+				if c.dorisTraceID != "" {
+					if _, err := execer.ExecContext(killCtx, fmt.Sprintf(`KILL QUERY "%s"`, c.dorisTraceID), nil); err == nil {
+						killedByTrace = true
+					}
+				}
+				if !killedByTrace && c.connID > 0 {
+					_, _ = execer.ExecContext(killCtx, fmt.Sprintf("KILL QUERY %d", c.connID), nil)
+				}
 			}
 			_ = sideConn.Close()
 		}

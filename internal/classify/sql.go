@@ -185,6 +185,39 @@ var sqlNonFunctionKeywords = map[string]bool{
 	"RETURNING": true, "LATERAL": true, "ONLY": true, "WITH": true, "RECURSIVE": true,
 }
 
+var dorisAIFunctions = map[string]bool{
+	"ai_classify":   true,
+	"ai_extract":    true,
+	"ai_filter":     true,
+	"ai_fixgrammar": true,
+	"ai_generate":   true,
+	"ai_mask":       true,
+	"ai_sentiment":  true,
+	"ai_similarity": true,
+	"ai_summarize":  true,
+	"ai_translate":  true,
+	"ai_agg":        true,
+}
+
+var dorisExternalTVFs = map[string]bool{
+	"s3":    true,
+	"hdfs":  true,
+	"http":  true,
+	"local": true,
+	"file":  true,
+	"jdbc":  true,
+	"query": true,
+}
+
+func isDorisFamilyEngine(engine string) bool {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "doris", "selectdb", "starrocks":
+		return true
+	default:
+		return false
+	}
+}
+
 var sqlExplainModifiers = map[string]bool{
 	"ANALYZE": true, "ANALYSE": true, "VERBOSE": true, "COSTS": true, "SETTINGS": true,
 	"BUFFERS": true, "WAL": true, "TIMING": true, "SUMMARY": true, "MEMORY": true,
@@ -192,6 +225,9 @@ var sqlExplainModifiers = map[string]bool{
 	"XML": true, "YAML": true, "EXTENDED": true, "PARTITIONS": true, "TREE": true,
 	"QUERY": true, "PLAN": true, "ESTIMATE": true, "SYNTAX": true, "AST": true,
 	"PIPELINE": true, "ON": true, "OFF": true, "TRUE": true, "FALSE": true,
+	"SHAPE": true, "PARSED": true, "ANALYZED": true, "REWRITTEN": true, "OPTIMIZED": true,
+	"ALL": true, "MEMO": true, "GRAPH": true, "COST": true, "PHYSICAL": true,
+	"LOGICAL": true, "DISTRIBUTED": true, "MERGED": true,
 }
 
 // CanonicalEngine normalizes engine names and compatible dialect aliases to their primary built-in engine key.
@@ -310,6 +346,8 @@ func classifySQL(engine, raw string) types.Classification {
 	}
 
 	backslashEscapes := sqlBackslashEscapes(engine)
+	dorisFamily := isDorisFamilyEngine(engine)
+	hasSetVarHint := hasSetVarOptimizerHint(trimmed, backslashEscapes)
 	stmts, unclosed := splitSQLStatementsWithOpts(trimmed, backslashEscapes)
 	if unclosed {
 		return types.Classification{
@@ -347,7 +385,7 @@ func classifySQL(engine, raw string) types.Classification {
 	}
 
 	for _, stmt := range stmts {
-		sum := classifySingleSQLWithOpts(stmt, backslashEscapes)
+		sum := classifySingleSQLWithOpts(stmt, backslashEscapes, dorisFamily)
 		out.Statements = append(out.Statements, sum)
 		for _, f := range sum.Flags {
 			flagSet[f] = true
@@ -360,6 +398,20 @@ func classifySQL(engine, raw string) types.Classification {
 		}
 	}
 
+	if hasSetVarHint {
+		flagSet["session_var_hint"] = true
+		if riskRank(types.RiskAdmin) > riskRank(out.RiskLevel) {
+			out.RiskLevel = types.RiskAdmin
+		}
+		out.IsReadOnly = false
+		if len(out.Statements) == 1 {
+			out.Statements[0].Flags = append(out.Statements[0].Flags, "session_var_hint")
+			if riskRank(types.RiskAdmin) > riskRank(out.Statements[0].RiskLevel) {
+				out.Statements[0].RiskLevel = types.RiskAdmin
+			}
+		}
+	}
+
 	for f := range flagSet {
 		out.RiskFlags = append(out.RiskFlags, f)
 	}
@@ -368,13 +420,13 @@ func classifySQL(engine, raw string) types.Classification {
 	return out
 }
 
-func classifySingleSQLWithOpts(stmt string, backslashEscapes bool) types.StatementSummary {
+func classifySingleSQLWithOpts(stmt string, backslashEscapes, dorisFamily bool) types.StatementSummary {
 	rawTokens := tokenizeSQLWithPunctuationOpts(stmt, backslashEscapes)
 	snippet := truncateSnippet(stmt, 120)
-	return classifySQLTokens(rawTokens, snippet)
+	return classifySQLTokens(rawTokens, snippet, dorisFamily)
 }
 
-func classifySQLTokens(rawTokens []string, snippet string) types.StatementSummary {
+func classifySQLTokens(rawTokens []string, snippet string, dorisFamily bool) types.StatementSummary {
 	if len(rawTokens) == 0 {
 		return types.StatementSummary{
 			StatementType: "UNKNOWN",
@@ -441,7 +493,7 @@ func classifySQLTokens(rawTokens []string, snippet string) types.StatementSummar
 				Snippet:       snippet,
 			}
 		}
-		innerSum := classifySQLTokens(innerRaw, snippet)
+		innerSum := classifySQLTokens(innerRaw, snippet, dorisFamily)
 		mergedFlags := append(flags, innerSum.Flags...)
 		if isAnalyze {
 			mergedFlags = append(mergedFlags, "explain_analyze")
@@ -500,10 +552,10 @@ func classifySQLTokens(rawTokens []string, snippet string) types.StatementSummar
 				}
 			}
 		}
-		return analyzeSelectQuery("WITH_SELECT", rawTokens, upper, kwUpper, flags, snippet)
+		return analyzeSelectQuery("WITH_SELECT", rawTokens, upper, kwUpper, flags, snippet, dorisFamily)
 
 	case "SELECT", "VALUES", "TABLE":
-		return analyzeSelectQuery(first, rawTokens, upper, kwUpper, flags, snippet)
+		return analyzeSelectQuery(first, rawTokens, upper, kwUpper, flags, snippet, dorisFamily)
 
 	case "SHOW", "DESCRIBE", "DESC":
 		return types.StatementSummary{
@@ -517,6 +569,18 @@ func classifySQLTokens(rawTokens []string, snippet string) types.StatementSummar
 		return classifyPragma(rawTokens, kwUpper, flags, snippet)
 
 	case "INSERT", "REPLACE":
+		if first == "INSERT" {
+			for _, tvf := range extractTableValuedFunctions(rawTokens) {
+				if dorisExternalTVFs[tvf] {
+					return types.StatementSummary{
+						StatementType: first,
+						RiskLevel:     types.RiskAdmin,
+						Flags:         append(flags, "external_table_function"),
+						Snippet:       snippet,
+					}
+				}
+			}
+		}
 		return types.StatementSummary{
 			StatementType: first,
 			RiskLevel:     types.RiskWrite,
@@ -568,7 +632,8 @@ func classifySQLTokens(rawTokens []string, snippet string) types.StatementSummar
 		}
 
 	case "GRANT", "REVOKE", "COPY", "LOAD", "CALL", "EXEC", "EXECUTE", "VACUUM", "ANALYZE", "REINDEX", "CLUSTER", "KILL", "FLUSH", "COMPACT", "RESET", "LOCK", "UNLOCK", "SET", "USE", "ATTACH", "DETACH",
-		"OPTIMIZE", "SYSTEM", "EXCHANGE", "BACKUP", "RESTORE", "DBCC", "SHUTDOWN", "RECONFIGURE", "BULK", "WAITFOR":
+		"OPTIMIZE", "SYSTEM", "EXCHANGE", "BACKUP", "RESTORE", "DBCC", "SHUTDOWN", "RECONFIGURE", "BULK", "WAITFOR",
+		"ADMIN", "EXPORT", "CANCEL", "PAUSE", "RESUME", "STOP", "SYNC", "SWITCH", "REFRESH", "RECOVER", "CLEAN", "INSTALL", "UNINSTALL":
 		if first == "COPY" && containsToken(kwUpper, "PROGRAM") {
 			flags = append(flags, "copy_program_rce")
 		}
@@ -650,12 +715,31 @@ func classifyPragma(rawTokens, kwUpper, flags []string, snippet string) types.St
 	}
 }
 
-func analyzeSelectQuery(stmtType string, rawTokens, upper, kwUpper, flags []string, snippet string) types.StatementSummary {
+func analyzeSelectQuery(stmtType string, rawTokens, upper, kwUpper, flags []string, snippet string, dorisFamily bool) types.StatementSummary {
 	fns := extractSQLFunctions(rawTokens)
+	tvfs := extractTableValuedFunctions(rawTokens)
 	fnRisk := types.RiskSafeRead
+	for _, tvf := range tvfs {
+		if dorisExternalTVFs[tvf] {
+			flags = append(flags, "external_table_function")
+			if riskRank(types.RiskAdmin) > riskRank(fnRisk) {
+				fnRisk = types.RiskAdmin
+			}
+		}
+	}
 	for _, fn := range fns {
 		if isSQLAdminFunction(fn) {
 			flags = append(flags, "dangerous_admin_function")
+			if riskRank(types.RiskAdmin) > riskRank(fnRisk) {
+				fnRisk = types.RiskAdmin
+			}
+		} else if dorisAIFunctions[fn] || (dorisFamily && fn == "embed") {
+			flags = append(flags, "external_ai_function")
+			if riskRank(types.RiskAdmin) > riskRank(fnRisk) {
+				fnRisk = types.RiskAdmin
+			}
+		} else if dorisFamily && dorisExternalTVFs[fn] {
+			flags = append(flags, "external_table_function")
 			if riskRank(types.RiskAdmin) > riskRank(fnRisk) {
 				fnRisk = types.RiskAdmin
 			}
@@ -976,6 +1060,233 @@ func HasReturningClause(raw string) bool {
 		}
 	}
 	return false
+}
+
+func extractTableValuedFunctions(rawTokens []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(fn string) {
+		if fn != "" && !seen[fn] {
+			seen[fn] = true
+			out = append(out, fn)
+		}
+	}
+	inFrom := map[int]bool{}
+	depth := 0
+	for i := 0; i < len(rawTokens); i++ {
+		u := strings.ToUpper(rawTokens[i])
+		switch u {
+		case "(":
+			depth++
+			continue
+		case ")":
+			delete(inFrom, depth)
+			if depth > 0 {
+				depth--
+			}
+			continue
+		case "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FETCH", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FOR", "LOCK", "RETURNING", "SET", ";":
+			inFrom[depth] = false
+			continue
+		}
+
+		expectTable := false
+		switch u {
+		case "FROM":
+			inFrom[depth] = true
+			expectTable = true
+		case "JOIN", "INTO":
+			expectTable = true
+		case ",":
+			if inFrom[depth] {
+				expectTable = true
+			}
+		}
+		if !expectTable {
+			continue
+		}
+		j := i + 1
+		for j < len(rawTokens) {
+			nu := strings.ToUpper(rawTokens[j])
+			if nu == "ONLY" || nu == "LATERAL" {
+				j++
+				continue
+			}
+			break
+		}
+		if j+1 >= len(rawTokens) {
+			continue
+		}
+		name := strings.ToLower(stripIdentifierQuotes(rawTokens[j]))
+		if rawTokens[j+1] == "(" && name != "" && name != "'str'" && !sqlNonFunctionKeywords[strings.ToUpper(rawTokens[j])] {
+			add(name)
+		}
+	}
+	return out
+}
+
+// hasSetVarOptimizerHint scans raw SQL outside quotes/line-comments for /*+ ... SET_VAR(...) ... */ hints.
+func hasSetVarOptimizerHint(s string, backslashEscapes bool) bool {
+	i := 0
+	n := len(s)
+	inSingle := false
+	inSingleEscape := false
+	inDouble := false
+	inBacktick := false
+	lineComment := false
+	blockDepth := 0
+	dollarTag := ""
+
+	for i < n {
+		ch := s[i]
+		if lineComment {
+			if ch == '\n' {
+				lineComment = false
+			}
+			i++
+			continue
+		}
+		if blockDepth > 0 {
+			if ch == '/' && i+1 < n && s[i+1] == '*' {
+				blockDepth++
+				i += 2
+				continue
+			}
+			if ch == '*' && i+1 < n && s[i+1] == '/' {
+				blockDepth--
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if dollarTag != "" {
+			if strings.HasPrefix(s[i:], dollarTag) {
+				i += len(dollarTag)
+				dollarTag = ""
+				continue
+			}
+			i++
+			continue
+		}
+		if inSingle {
+			if inSingleEscape && ch == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < n && s[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+				inSingleEscape = false
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				if i+1 < n && s[i+1] == '"' {
+					i += 2
+					continue
+				}
+				inDouble = false
+			}
+			i++
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				if i+1 < n && s[i+1] == '`' {
+					i += 2
+					continue
+				}
+				inBacktick = false
+			}
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && s[i+1] == '-' {
+			lineComment = true
+			i += 2
+			continue
+		}
+		if ch == '#' {
+			lineComment = true
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			if i+2 < n && s[i+2] == '+' {
+				end := strings.Index(s[i+3:], "*/")
+				if end >= 0 {
+					hintBody := s[i+3 : i+3+end]
+					if hintContainsSetVar(hintBody) {
+						return true
+					}
+					i = i + 3 + end + 2
+					continue
+				}
+			}
+			blockDepth = 1
+			i += 2
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			inSingleEscape = backslashEscapes || isSQLEscapeStringPrefix(s, i)
+			i++
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			i++
+			continue
+		}
+		if ch == '`' {
+			inBacktick = true
+			i++
+			continue
+		}
+		if ch == '$' {
+			if tag, ok := parseDollarTag(s[i:]); ok {
+				dollarTag = tag
+				i += len(tag)
+				continue
+			}
+		}
+		i++
+	}
+	return false
+}
+
+func hintContainsSetVar(body string) bool {
+	upper := strings.ToUpper(body)
+	offset := 0
+	for {
+		idx := strings.Index(upper[offset:], "SET_VAR")
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		// Ensure word boundary before SET_VAR.
+		if pos > 0 {
+			prev := upper[pos-1]
+			if (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				offset = pos + len("SET_VAR")
+				continue
+			}
+		}
+		after := pos + len("SET_VAR")
+		for after < len(upper) && isSQLWhitespace(upper[after]) {
+			after++
+		}
+		if after < len(upper) && upper[after] == '(' {
+			return true
+		}
+		offset = pos + len("SET_VAR")
+	}
 }
 
 func extractSQLFunctions(rawTokens []string) []string {

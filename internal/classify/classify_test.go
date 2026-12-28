@@ -335,3 +335,140 @@ COMMIT;`
 		t.Fatalf("START TRANSACTION..UPDATE..COMMIT classified as (%s, ro=%v, flags=%v), want write", gotTxnW.RiskLevel, gotTxnW.IsReadOnly, gotTxnW.RiskFlags)
 	}
 }
+
+func TestClassifyDorisTVFsAIFunctionsSetVarAndAdmin(t *testing.T) {
+	cases := []struct {
+		name     string
+		engine   string
+		sql      string
+		wantRisk types.RiskLevel
+		wantRO   bool
+		wantFlag string
+	}{
+		{
+			name:     "s3 tvf read blocked as admin",
+			engine:   "doris",
+			sql:      `SELECT * FROM s3("uri"="s3://bucket/a.parquet", "format"="parquet") LIMIT 10`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "external_table_function",
+		},
+		{
+			name:     "http tvf read blocked on mysql alias too",
+			engine:   "mysql",
+			sql:      `SELECT * FROM http("uri"="https://example.com/a.csv", "format"="csv") LIMIT 5`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "external_table_function",
+		},
+		{
+			name:     "query tvf passthrough blocked",
+			engine:   "doris",
+			sql:      `SELECT * FROM query("catalog"="pg", "query"="SELECT 1") LIMIT 1`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "external_table_function",
+		},
+		{
+			name:     "insert into local tvf export blocked as admin",
+			engine:   "doris",
+			sql:      `INSERT INTO local("file_path"="/tmp/out_", "backend_id"="10001", "format"="csv") SELECT * FROM t`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "external_table_function",
+		},
+		{
+			name:     "doris 4.x AI_SUMMARIZE blocked as admin",
+			engine:   "doris",
+			sql:      `SELECT AI_SUMMARIZE('res', txt) FROM reviews WHERE id = 1 LIMIT 5`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "external_ai_function",
+		},
+		{
+			name:     "doris 4.x ai_generate scalar blocked",
+			engine:   "doris",
+			sql:      `SELECT ai_generate('res', 'hello')`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "external_ai_function",
+		},
+		{
+			name:     "doris 4.x embed blocked on doris engine",
+			engine:   "doris",
+			sql:      `SELECT embed('res', 'hello')`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "external_ai_function",
+		},
+		{
+			name:     "SET_VAR optimizer hint blocked as admin",
+			engine:   "doris",
+			sql:      `SELECT /*+ SET_VAR(exec_mem_limit=107374182400) */ id FROM events WHERE id = 1 LIMIT 1`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+			wantFlag: "session_var_hint",
+		},
+		{
+			name:     "SET_VAR inside string literal stays safe_read",
+			engine:   "doris",
+			sql:      `SELECT '/*+ SET_VAR(query_timeout=1) */' AS note FROM events WHERE id = 1 LIMIT 1`,
+			wantRisk: types.RiskSafeRead,
+			wantRO:   true,
+		},
+		{
+			name:     "column names matching tvf names stay safe_read",
+			engine:   "doris",
+			sql:      `SELECT s3, file, query FROM events WHERE id = 1 LIMIT 10`,
+			wantRisk: types.RiskSafeRead,
+			wantRO:   true,
+		},
+		{
+			name:     "doris admin statement",
+			engine:   "doris",
+			sql:      `ADMIN SHOW REPLICA STATUS FROM events`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+		},
+		{
+			name:     "doris export statement",
+			engine:   "doris",
+			sql:      `EXPORT TABLE events TO 's3://bucket/export/'`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+		},
+		{
+			name:     "doris cancel load statement",
+			engine:   "doris",
+			sql:      `CANCEL LOAD FROM db WHERE LABEL = 'lbl1'`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+		},
+		{
+			name:     "doris switch catalog statement",
+			engine:   "doris",
+			sql:      `SWITCH hive_catalog`,
+			wantRisk: types.RiskAdmin,
+			wantRO:   false,
+		},
+		{
+			name:     "doris nereids EXPLAIN SHAPE PLAN stays safe_read",
+			engine:   "doris",
+			sql:      `EXPLAIN SHAPE PLAN SELECT id FROM events WHERE id = 1 LIMIT 10`,
+			wantRisk: types.RiskSafeRead,
+			wantRO:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classify.Classify(tc.engine, tc.sql)
+			if got.RiskLevel != tc.wantRisk || got.IsReadOnly != tc.wantRO {
+				t.Fatalf("Classify(%s, %q) = (%s, ro=%v, flags=%v), want (%s, ro=%v)", tc.engine, tc.sql, got.RiskLevel, got.IsReadOnly, got.RiskFlags, tc.wantRisk, tc.wantRO)
+			}
+			if tc.wantFlag != "" && !slices.Contains(got.RiskFlags, tc.wantFlag) {
+				t.Fatalf("expected flag %q in %v for %q", tc.wantFlag, got.RiskFlags, tc.sql)
+			}
+		})
+	}
+}

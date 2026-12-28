@@ -390,7 +390,8 @@ func ruleAppliesToTargetNormalized(r types.RiskPatternRule, engLower, engCanon s
 		matched := false
 		for _, e := range r.Engines {
 			el := strings.ToLower(strings.TrimSpace(e))
-			if el == "*" || el == "all" || el == engLower || (engCanon != "" && classify.CanonicalEngine(el) == engCanon) {
+			elCanon := classify.CanonicalEngine(el)
+			if el == "*" || el == "all" || el == engLower || (el == elCanon && engCanon != "" && elCanon == engCanon) {
 				matched = true
 				break
 			}
