@@ -35,14 +35,15 @@ func (s *Service) Execute(ctx context.Context, req types.ExecRequest) (types.Exe
 		return types.ExecResponse{}, fmt.Errorf("target %q has no bound instance", detail.Target.Ref)
 	}
 	engine := detail.Instance.Engine
+	classifyEngine := effectiveClassifyEngine(engine, detail.Instance.Capabilities)
 	drv, ok := s.drivers.Get(engine)
 	if !ok {
 		return types.ExecResponse{}, fmt.Errorf("driver %q not registered", engine)
 	}
 
-	cls, err := drv.Classify(ctx, req.Query)
+	cls, err := driver.ClassifyWithEngine(ctx, drv, classifyEngine, req.Query)
 	if err != nil {
-		cls = classify.Classify(engine, req.Query)
+		cls = classify.Classify(classifyEngine, req.Query)
 	}
 	eff := detail.EffectivePolicy
 	if s.IsServerMode() && rbac.ShouldForceReadOnly(p, scope) {
@@ -660,4 +661,14 @@ func buildExecResponseSkeleton(detail types.TargetDetail, cls types.Classificati
 		ErrorCode:       eval.DenyCode,
 		ErrorMessage:    eval.DenyMessage,
 	}
+}
+
+func effectiveClassifyEngine(engine string, caps *types.ServerCapabilities) string {
+	if caps != nil {
+		switch dialect := strings.ToLower(strings.TrimSpace(caps.Dialect)); dialect {
+		case "doris", "selectdb", "starrocks":
+			return dialect
+		}
+	}
+	return engine
 }

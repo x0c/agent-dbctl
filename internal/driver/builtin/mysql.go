@@ -44,6 +44,14 @@ func (d *MySQLDriver) Classify(_ context.Context, raw string) (types.Classificat
 	return classify.Classify("mysql", raw), nil
 }
 
+func (d *MySQLDriver) ClassifyForEngine(_ context.Context, engine, raw string) (types.Classification, error) {
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	if eng == "" {
+		eng = "mysql"
+	}
+	return classify.Classify(eng, raw), nil
+}
+
 func (d *MySQLDriver) Open(ctx context.Context, cfg driver.ConnectionConfig) (driver.Conn, error) {
 	myCfg, err := buildMySQLConfig(cfg)
 	if err != nil {
@@ -244,6 +252,9 @@ type mysqlConn struct {
 }
 
 func (c *mysqlConn) effectiveEngine() string {
+	if caps := c.Capabilities(); caps != nil && isDorisFamilyName(caps.Dialect) {
+		return strings.ToLower(strings.TrimSpace(caps.Dialect))
+	}
 	if eng := strings.ToLower(strings.TrimSpace(c.cfg.Engine)); eng != "" {
 		return eng
 	}

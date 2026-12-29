@@ -89,6 +89,22 @@ type Driver interface {
 	Classify(ctx context.Context, raw string) (types.Classification, error)
 }
 
+// EngineClassifier is optionally implemented by drivers that serve multiple
+// dialect aliases (e.g., MySQLDriver handling doris/selectdb/starrocks) so
+// classification preserves the resolved engine/dialect name.
+type EngineClassifier interface {
+	ClassifyForEngine(ctx context.Context, engine, raw string) (types.Classification, error)
+}
+
+// ClassifyWithEngine invokes EngineClassifier when implemented by drv,
+// falling back to drv.Classify for single-dialect and plugin drivers.
+func ClassifyWithEngine(ctx context.Context, drv Driver, engine, raw string) (types.Classification, error) {
+	if ec, ok := drv.(EngineClassifier); ok {
+		return ec.ClassifyForEngine(ctx, engine, raw)
+	}
+	return drv.Classify(ctx, raw)
+}
+
 // Conn represents an opened engine connection with explicit cancellation discard.
 type Conn interface {
 	Ping(ctx context.Context) (types.PingResult, error)

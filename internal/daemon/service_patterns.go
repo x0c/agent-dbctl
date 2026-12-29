@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/x0c/agent-dbctl/internal/classify"
+	"github.com/x0c/agent-dbctl/internal/driver"
 	"github.com/x0c/agent-dbctl/internal/policy"
 	"github.com/x0c/agent-dbctl/internal/rbac"
 	"github.com/x0c/agent-dbctl/internal/types"
@@ -31,6 +32,7 @@ func (s *Service) TestRiskPattern(ctx context.Context, req types.PatternTestRequ
 	var tgt types.Target
 	var eff types.EffectivePolicy
 	engine := strings.TrimSpace(req.Engine)
+	classifyEngine := engine
 	if strings.TrimSpace(req.TargetID) != "" {
 		detail, err := s.ResolveTarget(ctx, req.TargetID, "")
 		if err != nil {
@@ -45,6 +47,7 @@ func (s *Service) TestRiskPattern(ctx context.Context, req types.PatternTestRequ
 		eff = detail.EffectivePolicy
 		if detail.Instance != nil {
 			engine = detail.Instance.Engine
+			classifyEngine = effectiveClassifyEngine(engine, detail.Instance.Capabilities)
 		}
 	} else {
 		if s.IsServerMode() {
@@ -55,6 +58,7 @@ func (s *Service) TestRiskPattern(ctx context.Context, req types.PatternTestRequ
 		if engine == "" {
 			engine = "postgres"
 		}
+		classifyEngine = engine
 		tier := req.SafetyTier
 		if tier == "" {
 			tier = types.SafetyTierGuarded
@@ -83,12 +87,12 @@ func (s *Service) TestRiskPattern(ctx context.Context, req types.PatternTestRequ
 	var cls types.Classification
 	if drv, ok := s.drivers.Get(engine); ok {
 		var err error
-		cls, err = drv.Classify(ctx, req.Query)
+		cls, err = driver.ClassifyWithEngine(ctx, drv, classifyEngine, req.Query)
 		if err != nil {
-			cls = classify.Classify(engine, req.Query)
+			cls = classify.Classify(classifyEngine, req.Query)
 		}
 	} else {
-		cls = classify.Classify(engine, req.Query)
+		cls = classify.Classify(classifyEngine, req.Query)
 	}
 
 	var draftMatched *types.MatchedRule
