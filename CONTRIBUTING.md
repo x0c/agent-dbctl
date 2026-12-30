@@ -37,6 +37,20 @@ go test -v ./internal/daemon -run TestLiveMultiDatabaseEngines
 
 Without a validly licensed KingbaseES test instance, KingbaseES wire behavior (including default `TLSMode` SSL fallback) is verified offline via mock PostgreSQL wire-protocol tests in `internal/driver/builtin` and default-parameter daemon/CLI probes.
 
+To run `TestLiveDoris` against an Apache Doris 4.1+ instance (e.g., `apache/doris:all-in-one-4.1.3`, which requires Linux host `vm.max_map_count >= 2000000`, exposes MySQL protocol on port `9030`, and accepts `-e FE_HEAP=1024m -e BE_CONFIG_EXTRA="mem_limit = 2G"`), seed `events` (partitioned `DUPLICATE KEY` table with `ANALYZE TABLE` stats), `dim_region`, and `no_stats_tbl` (unanalyzed table verifying fail-closed `planned with unknown column statistics`), then supply credentials strictly via environment variables:
+
+```sh
+AGENT_DBCTL_LIVE_TEST=1 \
+AGENT_DBCTL_DORIS_HOST=<test-host> \
+AGENT_DBCTL_DORIS_PORT=9030 \
+AGENT_DBCTL_DORIS_RO_USER=adbctl_ro \
+AGENT_DBCTL_DORIS_RO_PASS='<ro-password>' \
+AGENT_DBCTL_DORIS_RW_USER=adbctl_rw \
+AGENT_DBCTL_DORIS_RW_PASS='<rw-password>' \
+AGENT_DBCTL_DORIS_DB=agent_dbctl_test \
+go test -v ./internal/daemon -run TestLiveDoris
+```
+
 ### Packaged Linux Server Smoke
 
 On a Linux host with Docker Compose, build `dist/agent-dbctl` and run `python3 scripts/server_smoke.py`. The isolated stack uses PostgreSQL control-plane storage, Redis events/results, an RS256/PKCE OIDC fixture, real CLI device confirmation, two independent human approvals, readback, and audit verification. It creates synthetic users/data and removes its own containers, volumes, image, and temporary client configuration afterward. The CI `server-smoke` job is mandatory for stable release attestation.
