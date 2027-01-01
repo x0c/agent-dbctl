@@ -126,16 +126,29 @@ Agent defaults:
 				*exitCode = writeRPCErr(ic, err)
 				return nil
 			}
-			if client.IsRemote() && resp.Status == types.OpWaitingApproval && !execOpts.dryRun && !execOpts.preflight && !execOpts.noBrowser {
-				if openURL, ok := resolveAutoOpenApprovalURL(resp.ApprovalURL); ok {
-					_ = openBrowserFn(openURL)
+			var browserOpened *bool
+			var browserOpenErr string
+			if client.IsRemote() && resp.Status == types.OpWaitingApproval && !execOpts.dryRun && !execOpts.preflight {
+				opened := false
+				if !execOpts.noBrowser {
+					if openURL, ok := resolveAutoOpenApprovalURL(resp.ApprovalURL); ok {
+						if bErr := openBrowserFn(openURL); bErr != nil {
+							browserOpenErr = bErr.Error()
+						} else {
+							opened = true
+						}
+					}
 				}
+				browserOpened = &opened
 			}
 			if client.IsRemote() && waitVal && !execOpts.dryRun && !execOpts.preflight &&
 				(resp.Status == types.OpWaitingApproval || resp.Status == types.OpRunning || resp.Status == types.OpPending) {
-				waitDur := 600 * time.Second
+				if resp.Status == types.OpWaitingApproval && resp.ApprovalURL != "" {
+					_, _ = fmt.Fprintf(ic.Stderr, "Waiting for approval %s: %s\n", resp.OperationID, resp.ApprovalURL)
+				}
+				var waitDur time.Duration
 				if resp.Evaluation.EffectivePolicy.ApprovalTimeoutSec > 0 {
-					waitDur = time.Duration(resp.Evaluation.EffectivePolicy.ApprovalTimeoutSec) * time.Second
+					waitDur = time.Duration(resp.Evaluation.EffectivePolicy.ApprovalTimeoutSec)*time.Second + waitApprovalExecutionGrace
 				}
 				if wResp, wErr := waitForOperationLoop(cmd.Context(), client, resp.OperationID, waitDur); wErr == nil {
 					resp = wResp
@@ -148,10 +161,12 @@ Agent defaults:
 			}
 
 			*exitCode = renderExecOutcomeWithOpts(ic, resp, execRenderOpts{
-				outPath:  execOpts.out,
-				forceOut: execOpts.force,
-				format:   format,
-				verbose:  execOpts.verbose,
+				outPath:        execOpts.out,
+				forceOut:       execOpts.force,
+				format:         format,
+				verbose:        execOpts.verbose,
+				browserOpened:  browserOpened,
+				browserOpenErr: browserOpenErr,
 			}, meta)
 			return nil
 		},
@@ -189,10 +204,12 @@ Agent defaults:
 }
 
 type execRenderOpts struct {
-	outPath  string
-	forceOut bool
-	format   string
-	verbose  bool
+	outPath        string
+	forceOut       bool
+	format         string
+	verbose        bool
+	browserOpened  *bool
+	browserOpenErr string
 }
 
 func normalizeExecFormat(raw string) (string, error) {
@@ -305,6 +322,12 @@ func renderExecOutcomeWithOpts(ic IOContext, resp types.ExecResponse, opts execR
 		if resp.ApprovalExpires != "" {
 			ctxMap["expires_at_utc"] = resp.ApprovalExpires
 		}
+		if resp.Status == types.OpWaitingApproval && opts.browserOpened != nil {
+			ctxMap["browser_opened"] = *opts.browserOpened
+			if opts.browserOpenErr != "" {
+				ctxMap["browser_open_error"] = opts.browserOpenErr
+			}
+		}
 		if resp.ReviewerNote != "" {
 			ctxMap["reviewer_note"] = resp.ReviewerNote
 			hint = "Reviewer note: " + resp.ReviewerNote
@@ -340,20 +363,23 @@ func renderExecOutcomeWithOpts(ic IOContext, resp types.ExecResponse, opts execR
 		case resp.Status == types.OpTimedOut && !resp.Classification.IsReadOnly:
 			hint = "Write/mutating query timed out; verify state via read-only query before retrying."
 		case resp.Status == types.OpWaitingApproval:
-			hint = "Human confirmation requested. Run op wait or open approval_url in browser."
+			hint = "Human confirmation requested. Run `op wait` as a background shell task to resume automatically when approved or rejected, and share approval_url as fallback."
 			if len(resp.Evaluation.MatchedRules) > 0 {
 				top := resp.Evaluation.MatchedRules[0]
 				label := top.ConfirmTitle
 				if label == "" {
 					label = top.RuleName
 				}
-				hint = fmt.Sprintf("High-risk pattern matched (%s). Run op wait or confirm in browser.", label)
+				hint = fmt.Sprintf("High-risk pattern matched (%s). Run `op wait` as a background shell task to resume automatically after confirmation in browser.", label)
 			} else if resp.Classification.RiskLevel == types.RiskSafeRead && sliceContains(resp.Evaluation.TriggerReasons, "preflight_full_scan") {
-				hint = "Safe read triggered approval because EXPLAIN detected a full table scan. Confirm in browser or configure `--scan-read-mode reason_only` on this target."
+				hint = "Safe read triggered approval because EXPLAIN detected a full table scan. Run `op wait` as a background shell task while confirming in browser, or configure `--scan-read-mode reason_only` on this target."
+			}
+			if opts.browserOpenErr != "" {
+				hint = fmt.Sprintf("Could not auto-open browser (%s). Share or open approval_url manually. %s", opts.browserOpenErr, hint)
 			}
 			if resp.OperationID != "" {
 				next = append(next,
-					fmt.Sprintf("%s op wait %s --timeout 60s --json", ic.BinPath, resp.OperationID),
+					fmt.Sprintf("%s op wait %s --json", ic.BinPath, resp.OperationID),
 					fmt.Sprintf("%s op status %s --json", ic.BinPath, resp.OperationID),
 				)
 			}

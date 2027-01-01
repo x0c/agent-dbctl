@@ -66,14 +66,32 @@ func newUICmd(ioCtx func() IOContext, version, commit string, exitCode *int) *co
 					return nil
 				}
 			}
+			browserOpened := false
+			browserOpenErr := ""
 			if !uiNoOpen && os.Getenv(config.EnvNoBrowser) != "1" {
-				_ = openBrowserFn(targetURL)
+				if bErr := openBrowserFn(targetURL); bErr != nil {
+					browserOpenErr = bErr.Error()
+				} else {
+					browserOpened = true
+				}
 			}
 			if ic.JSONMode {
-				*exitCode = ic.WriteSuccess(map[string]any{"web_url": targetURL, "base_url": id.WebURL, "session": id.Session}, types.Meta{})
+				payload := map[string]any{
+					"web_url":        targetURL,
+					"base_url":       id.WebURL,
+					"session":        id.Session,
+					"browser_opened": browserOpened,
+				}
+				if browserOpenErr != "" {
+					payload["browser_open_error"] = browserOpenErr
+				}
+				*exitCode = ic.WriteSuccess(payload, types.Meta{})
 				return nil
 			}
 			_, _ = fmt.Fprintf(ic.Stdout, "Web Console: %s\n", targetURL)
+			if browserOpenErr != "" {
+				_, _ = fmt.Fprintf(ic.Stderr, "Warning: failed to open browser: %s\n", browserOpenErr)
+			}
 			return nil
 		},
 	}

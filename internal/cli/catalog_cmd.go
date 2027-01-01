@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
-	"github.com/x0c/agent-dbctl/internal/approval"
 	"github.com/x0c/agent-dbctl/internal/config"
 	"github.com/x0c/agent-dbctl/internal/daemon"
 	drvplugin "github.com/x0c/agent-dbctl/internal/driver/plugin"
@@ -149,7 +148,7 @@ with --open-secret or 'agent-dbctl ui open --credential <name>'.`,
 			}
 			if !addOpts.dryRun && addOpts.openSecret && len(res.MissingSecrets) > 0 && os.Getenv(config.EnvNoBrowser) != "1" {
 				if res.MissingSecrets[0].SetupURL != "" {
-					_ = approval.OpenBrowser(res.MissingSecrets[0].SetupURL)
+					_ = openBrowserFn(res.MissingSecrets[0].SetupURL)
 				}
 			}
 			if ic.JSONMode {
@@ -939,7 +938,7 @@ func registerCatalogCommands(
 			}
 			if !credSet.dryRun && credSet.openSecret && len(res.MissingSecrets) > 0 && os.Getenv(config.EnvNoBrowser) != "1" {
 				if res.MissingSecrets[0].SetupURL != "" {
-					_ = approval.OpenBrowser(res.MissingSecrets[0].SetupURL)
+					_ = openBrowserFn(res.MissingSecrets[0].SetupURL)
 				}
 			}
 			if ic.JSONMode {
@@ -1408,7 +1407,7 @@ func registerCatalogCommands(
 			}
 			if !topoApplyOpts.dryRun && topoApplyOpts.openSecret && len(res.MissingSecrets) > 0 && os.Getenv(config.EnvNoBrowser) != "1" {
 				if res.MissingSecrets[0].SetupURL != "" {
-					_ = approval.OpenBrowser(res.MissingSecrets[0].SetupURL)
+					_ = openBrowserFn(res.MissingSecrets[0].SetupURL)
 				}
 			}
 			if ic.JSONMode {

@@ -32,11 +32,7 @@ func newOpWaitCmd(ioCtx func() IOContext, version, commit string, exitCode *int)
 				*exitCode = writeClientInitErr(ic, err)
 				return nil
 			}
-			timeout := opts.timeout
-			if timeout <= 0 {
-				timeout = 120 * time.Second
-			}
-			resp, err := waitForOperationLoop(cmd.Context(), client, args[0], timeout)
+			resp, err := waitForOperationLoop(cmd.Context(), client, args[0], opts.timeout)
 			if err != nil {
 				*exitCode = writeRPCErr(ic, err)
 				return nil
@@ -50,11 +46,11 @@ func newOpWaitCmd(ioCtx func() IOContext, version, commit string, exitCode *int)
 			return nil
 		},
 	}
-	cmd.Flags().DurationVar(&opts.timeout, "timeout", 120*time.Second, "Maximum wait duration (1s..10m)")
+	cmd.Flags().DurationVar(&opts.timeout, "timeout", 0, "Maximum wait duration (default 0 waits until approval/execution settles or expires)")
 	cmd.Flags().StringVar(&opts.format, "format", "auto", "Result row format: auto, rows, or objects")
 	cmd.Flags().BoolVar(&opts.verbose, "verbose", false, "Include full policy evaluation and preflight plan_raw metadata")
 	cmd.Flags().StringVar(&opts.outPath, "out", "", "Write result JSON atomically to file path")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "Overwrite existing --out file")
-	annotateCommand(cmd, RiskRead, "agent-dbctl op wait op_012345 --timeout 60s --json")
+	annotateCommand(cmd, RiskRead, "agent-dbctl op wait op_012345 --json\nagent-dbctl op wait op_012345 --timeout 10m --format objects --json")
 	return cmd
 }

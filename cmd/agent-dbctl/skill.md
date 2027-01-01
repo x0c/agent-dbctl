@@ -71,10 +71,12 @@ When a database is not yet registered (`db list` returns empty or `db_not_found`
    - Pass queries via `--sql`, `--file <path>`, `--stdin`, or as a single optional positional argument (`exec --db <ref> "<query>"`). Prefer `--file <path>` or `--stdin` for multi-line SQL or JSON queries to avoid shell escaping errors.
    - Pass `--format objects` on SQL queries when working with wide tables and you want `records: [{col: val}]` instead of positional `columns` + `rows` arrays.
    - Always pass `--reason "<concise reason>"` on writes, production queries, or any operation that may trigger human approval; by default (`require_reason_for_approval`), approval requests without `--reason` are rejected with exit `2` (`reason_required`).
-   - In non-TTY agent shells, `exec` defaults to `--wait=false` when `--wait` is omitted so approvals return `operation_id` immediately (`exit 7`) instead of hitting tool timeouts; in PTY-allocated shells (where both stdin and stdout are TTYs), pass `--wait=false` explicitly, then follow up with `op wait` or `op status`:
+   - In non-TTY agent shells, `exec` defaults to `--wait=false` when `--wait` is omitted so approvals return `operation_id` immediately (`exit 7`) instead of hitting tool timeouts; in PTY-allocated shells (where both stdin and stdout are TTYs), pass `--wait=false` explicitly. When `exit 7` (`waiting_approval`) is returned, **immediately launch `op wait` as a background shell task** (its default `--timeout 0` waits across the full approval window until approved+executed, rejected, cancelled, or expired, retrying brief network blips automatically) so the host agent wakes up automatically once the human clicks Approve/Reject:
      ```sh
      "$BIN" exec --db <ref> --wait=false --reason "Backfill stuck order state" --sql "UPDATE ..." --json
-     "$BIN" op wait <operation_id> --timeout 60s --json
+     # On exit 7 (waiting_approval), launch op wait in the background (agent async/background shell task):
+     "$BIN" op wait <operation_id> --json
+     # Inspect snapshot manually only if needed:
      "$BIN" op status <operation_id> --json
      ```
    - Inspect or verify recent audit trails when auditing past runs:
@@ -87,7 +89,11 @@ When a database is not yet registered (`db list` returns empty or `db_not_found`
 
 - Check `ok == true` (exit code `0`) rather than assuming non-empty stdout means success. On normal `exec` success, `data` directly exposes `operation_id`, `status`, `columns`/`rows` (or `records` with `--format objects`), `documents`, `kv_result`, `affected_rows`, `fetched_rows`, `returned_rows`, `truncated`, `cutoff_reason`, and `latency_ms`.
 - **Exit `2` (`reason_required`)**: the operation triggered human approval but `--reason` was empty; re-run with `--reason "<concise business reason>"`.
-- **Exit `7` (`waiting_approval`)**: human confirmation is open in the Web Console (auto-opened in the user's browser for both local and remote contexts unless `--no-browser`, `AGENT_DBCTL_NO_BROWSER=1`, or a headless CI runner env is set (generic `CI=1` in desktop coding-agent shells still auto-opens)). Run `"$BIN" op wait <operation_id> --timeout 60s --json` or share `error.context.approval_url` with the user. Note that custom high-risk pattern rules (`error.context.matched_rules`) can force secondary confirmation even on `dev`/`yolo` targets; surface `confirm_title` and `confirm_message` alongside `approval_url`.
+- **Exit `7` (`waiting_approval`)**: human confirmation is open in the Web Console (auto-opened in the user's browser for both local and remote contexts unless `--no-browser`, `AGENT_DBCTL_NO_BROWSER=1`, or a headless CI runner env is set; generic `CI=1` in desktop coding-agent shells still auto-opens; check `error.context.browser_opened` / `browser_open_error`). **Standard auto-resume workflow**:
+  1. Immediately start `"$BIN" op wait <operation_id> --json` (pass `--format objects` / `--out` if desired; default `--timeout 0` covers the full approval window until settled/expired) as a **background shell task** (using the host agent's background command feature—never poll in a foreground loop).
+  2. Tell the user briefly what is waiting for approval and include `error.context.approval_url` as a clickable fallback (highlighting it if `browser_opened == false`), then **end your turn to wait for the background `op wait` completion notification** instead of asking the user to manually reply after approving.
+  3. When `op wait` finishes (`exit 0` with execution results, `exit 4` if rejected with `reviewer_note`, or `exit 6` if expired), resume immediately with the returned data.
+  Note that custom high-risk pattern rules (`error.context.matched_rules`) can force secondary confirmation even on `dev`/`yolo` targets; surface `confirm_title` and `confirm_message` alongside `approval_url`.
 - **Exit `4` (`approval_rejected` / `policy_denied` / `prod_frozen`)**: read `error.hint`, `error.context.matched_rules` (when a custom high-risk pattern denied the statement), and `error.context.reviewer_note`. Never replay a rejected query verbatim; rewrite it according to the reviewer's feedback or stop.
 - **Exit `1` (`driver_error`)**: inspect `error.hint` and `error.next_commands` (e.g. run `db schema <ref>` when a column or table name is wrong).
 - **Exit `6` (`query_timeout`)**: if `error.retryable` is `false` (write/DDL/unknown), **do not auto-replay**. Run a bounded read-only query first to verify whether the write landed.

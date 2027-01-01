@@ -14,7 +14,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/x0c/agent-dbctl/internal/approval"
 	"github.com/x0c/agent-dbctl/internal/auth"
 	"github.com/x0c/agent-dbctl/internal/config"
 	"github.com/x0c/agent-dbctl/internal/daemon"
@@ -51,22 +50,54 @@ func resolveRemoteToken(paths config.Paths, ctxCfg config.ClientContext) string 
 	return ""
 }
 
-func waitForOperationLoop(ctx context.Context, client *daemon.Client, opID string, totalTimeout time.Duration) (types.ExecResponse, error) {
-	if totalTimeout <= 0 {
-		totalTimeout = 120 * time.Second
+const (
+	defaultWaitSettledCeiling   = 15 * time.Minute
+	maxWaitSettledCeiling       = 30 * time.Minute
+	waitApprovalExecutionGrace  = 2 * time.Minute
+	maxWaitTransientRetries     = 5
+	maxWaitRetryBackoff         = 5 * time.Second
+)
+
+var waitRetryBackoffBase = time.Second
+
+func isTerminalExecStatus(st types.OperationStatus) bool {
+	switch st {
+	case types.OpSucceeded, types.OpFailed, types.OpDenied, types.OpRejected, types.OpExpired, types.OpCancelled, types.OpTimedOut:
+		return true
+	default:
+		return false
 	}
-	if !client.IsRemote() {
-		tSec := int(totalTimeout.Seconds())
-		if tSec <= 0 {
-			tSec = 1
-		}
-		var resp types.ExecResponse
-		err := client.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/rpc/v1/ops/%s/wait?timeout_sec=%d", url.PathEscape(opID), tSec), nil, &resp)
-		return resp, err
+}
+
+func isNonRetryableWaitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var le *daemon.LookupError
+	return errors.As(err, &le)
+}
+
+func waitForOperationLoop(ctx context.Context, client *daemon.Client, opID string, totalTimeout time.Duration) (types.ExecResponse, error) {
+	autoSettled := totalTimeout <= 0
+	now := time.Now()
+	var deadline time.Time
+	if autoSettled {
+		deadline = now.Add(defaultWaitSettledCeiling)
+	} else {
+		deadline = now.Add(totalTimeout)
+	}
+	hardCap := now.Add(maxWaitSettledCeiling)
+
+	maxChunk := 600 * time.Second
+	if client.IsRemote() {
+		maxChunk = 25 * time.Second
 	}
 
-	deadline := time.Now().Add(totalTimeout)
 	var last types.ExecResponse
+	consecutiveErrs := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return last, err
@@ -76,21 +107,56 @@ func waitForOperationLoop(ctx context.Context, client *daemon.Client, opID strin
 			return last, nil
 		}
 		chunk := rem
-		if chunk > 25*time.Second {
-			chunk = 25 * time.Second
+		if chunk > maxChunk {
+			chunk = maxChunk
 		}
 		chunkSec := int(chunk.Seconds())
 		if chunkSec <= 0 {
 			chunkSec = 1
 		}
 		var resp types.ExecResponse
-		if err := client.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/rpc/v1/ops/%s/wait?timeout_sec=%d", url.PathEscape(opID), chunkSec), nil, &resp); err != nil {
-			return last, err
+		err := client.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/rpc/v1/ops/%s/wait?timeout_sec=%d", url.PathEscape(opID), chunkSec), nil, &resp)
+		if err != nil {
+			if isNonRetryableWaitError(err) {
+				return last, err
+			}
+			consecutiveErrs++
+			if consecutiveErrs > maxWaitTransientRetries {
+				return last, err
+			}
+			backoff := waitRetryBackoffBase * time.Duration(1<<(consecutiveErrs-1))
+			if backoff > maxWaitRetryBackoff {
+				backoff = maxWaitRetryBackoff
+			}
+			if remLeft := time.Until(deadline); remLeft <= 0 {
+				return last, err
+			} else if backoff > remLeft {
+				backoff = remLeft
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return last, ctx.Err()
+			case <-timer.C:
+			}
+			continue
 		}
+		consecutiveErrs = 0
 		last = resp
-		switch resp.Status {
-		case types.OpSucceeded, types.OpFailed, types.OpDenied, types.OpRejected, types.OpExpired, types.OpCancelled, types.OpTimedOut:
+		if isTerminalExecStatus(resp.Status) {
 			return resp, nil
+		}
+		if autoSettled && resp.ApprovalExpires != "" {
+			if exp, parseErr := time.Parse(time.RFC3339Nano, resp.ApprovalExpires); parseErr == nil {
+				targetDeadline := exp.Add(waitApprovalExecutionGrace)
+				if targetDeadline.After(hardCap) {
+					targetDeadline = hardCap
+				}
+				if targetDeadline.After(deadline) {
+					deadline = targetDeadline
+				}
+			}
 		}
 	}
 }
@@ -469,7 +535,7 @@ func newLoginCmd(ioCtx func() IOContext, version, commit string, exitCode *int) 
 						_, _ = fmt.Fprintf(ic.Stderr, "Open %s and confirm code: %s\n", confirmURL, startResp.UserCode)
 					}
 					if confirmURL != "" && !ic.NoInput && os.Getenv(config.EnvNoBrowser) != "1" {
-						_ = approval.OpenBrowser(confirmURL)
+						_ = openBrowserFn(confirmURL)
 					}
 					expiresIn := startResp.ExpiresIn
 					if expiresIn <= 0 {
@@ -531,7 +597,7 @@ func newLoginCmd(ioCtx func() IOContext, version, commit string, exitCode *int) 
 					}
 					_, _ = fmt.Fprintf(ic.Stderr, "Open %s and enter code: %s\n", dev.VerificationURI, dev.UserCode)
 					if dev.VerificationURIComplete != "" && !ic.NoInput && os.Getenv(config.EnvNoBrowser) != "1" {
-						_ = approval.OpenBrowser(dev.VerificationURIComplete)
+						_ = openBrowserFn(dev.VerificationURIComplete)
 					}
 					deadline := time.Now().Add(time.Duration(dev.ExpiresIn) * time.Second)
 					interval := time.Duration(dev.Interval) * time.Second
